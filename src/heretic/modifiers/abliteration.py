@@ -21,6 +21,7 @@ from torch import Tensor
 
 from heretic.config import DatasetSpecification, SingleDatasetSpecification
 from heretic.modifier import Context, Modifier, Serializable
+from heretic.progress import track_layers
 from heretic.utils import format_dataset_specification, print
 
 
@@ -327,7 +328,7 @@ class Abliteration(Modifier[Parameters]):
 
         # Note that some implementations of abliteration also orthogonalize
         # the embedding matrix, but it's unclear if that has any benefits.
-        for layer_index in range(len(model.get_layers())):
+        for layer_index in track_layers(range(len(model.get_layers())), "Abliteration"):
             for component, modules in model.get_layer_modules(layer_index).items():
                 weight_distribution = parameters.weight_distributions[component]
 

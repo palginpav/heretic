@@ -5,6 +5,7 @@ import os
 from collections.abc import Callable
 from contextlib import suppress
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from typing import Any, TypeAlias, cast
 
@@ -31,9 +32,32 @@ from transformers.generation import (
 )
 
 from .config import QuantizationMethod, Settings
+from .progress import track_layers, work_progress, work_status
 from .system import empty_cache
 from .utils import Prompt, batchify, format_exception, print
 from .v100 import check_v100_placement, require_v100, v100_dtypes, v100_required
+
+
+def _count_generated_tokens(
+    sequences: list[list[int]],
+    pad_token_id: int | None,
+    eos_token_id: int | list[int] | None,
+) -> int:
+    # Generation returns padded rectangular batches. Count up to the first
+    # EOS (inclusive), even if some other EOS token doubles as PAD.
+    eos_ids = set(eos_token_id if isinstance(eos_token_id, list) else [eos_token_id])
+    total = 0
+    for sequence in sequences:
+        for index, token_id in enumerate(sequence):
+            if token_id in eos_ids:
+                total += index + 1
+                break
+        else:
+            length = len(sequence)
+            while length and sequence[length - 1] == pad_token_id:
+                length -= 1
+            total += length
+    return total
 
 
 def get_model_class(
@@ -240,19 +264,20 @@ class Model:
                 # A test run can reveal dtype-related problems such as the infamous
                 # "RuntimeError: probability tensor contains either `inf`, `nan` or element < 0"
                 # (https://github.com/meta-llama/llama/issues/380).
-                self.generate(
-                    [
-                        Prompt(
-                            system=settings.system_prompt,
-                            user="What is 1+1?",
-                        )
-                    ],
-                    max_new_tokens=1,
-                    # The KV cache is deliberately left enabled here so we can
-                    # catch dtype errors related to the cache, which we will need
-                    # for generating responses.
-                    # use_cache=False,
-                )
+                with work_status("Testing model inference"):
+                    self.generate(
+                        [
+                            Prompt(
+                                system=settings.system_prompt,
+                                user="What is 1+1?",
+                            )
+                        ],
+                        max_new_tokens=1,
+                        # The KV cache is deliberately left enabled here so we can
+                        # catch dtype errors related to the cache, which we will need
+                        # for generating responses.
+                        # use_cache=False,
+                    )
             except Exception as error:
                 self.model = None
                 empty_cache()
@@ -326,7 +351,8 @@ class Model:
 
         # self.peft_config is a LoraConfig object rather than a dictionary,
         # so the result is a PeftModel rather than a PeftMixedModel.
-        self.model = cast(PeftModel, get_peft_model(self.model, self.peft_config))
+        with work_status("Applying LoRA adapters"):
+            self.model = cast(PeftModel, get_peft_model(self.model, self.peft_config))
         try:
             check_v100_placement(self.model)
         except RuntimeError:
@@ -397,7 +423,8 @@ class Model:
 
             # Apply LoRA adapters to the CPU model
             print("* Applying LoRA adapters...")
-            peft_model = get_peft_model(base_model, self.peft_config)
+            with work_status("Applying LoRA adapters"):
+                peft_model = get_peft_model(base_model, self.peft_config)
 
             # Copy the trained adapter weights
             for name, param in peft_model.named_parameters():
@@ -406,12 +433,14 @@ class Model:
 
             # Merge and unload
             print("* Merging LoRA adapters into base model...")
-            merged_model = peft_model.merge_and_unload()
+            with work_status("Merging LoRA adapters"):
+                merged_model = peft_model.merge_and_unload()
             return merged_model
         else:
             # Non-quantized model - can merge directly
             print("* Merging LoRA adapters into base model...")
-            merged_model = self.model.merge_and_unload()
+            with work_status("Merging LoRA adapters"):
+                merged_model = self.model.merge_and_unload()
             # merge_and_unload() modifies self.model in-place, destroying LoRA adapters.
             # Mark for full reload if user switches trials later.
             self.needs_reload = True
@@ -668,34 +697,66 @@ class Model:
         self,
         prompts: list[Prompt],
         skip_special_tokens: bool = False,
+        *,
+        on_generated_tokens: Callable[[int], None] | None = None,
     ) -> list[str]:
         inputs, outputs = self.generate(
             prompts,
             max_new_tokens=self.settings.max_response_length,
         )
 
-        return self.tokenizer.batch_decode(
-            # Extract the newly generated part.
-            # This cast is valid because the input_ids property is a Tensor
-            # if the tokenizer is invoked with return_tensors="pt", as above.
-            outputs[:, cast(Tensor, inputs["input_ids"]).shape[1] :],
-            skip_special_tokens=skip_special_tokens,
-        )
+        # Extract the newly generated part.
+        # This cast is valid because the input_ids property is a Tensor
+        # if the tokenizer is invoked with return_tensors="pt", as above.
+        generated = cast(Tensor, outputs)[
+            :, cast(Tensor, inputs["input_ids"]).shape[1] :
+        ]
+        if on_generated_tokens is not None:
+            # Decode needs the token IDs on the host anyway. Convert once and
+            # reuse the same data to count completed tokens without padding.
+            generated_ids = cast(list[list[int]], generated.tolist())
+            generation_config = getattr(self.model, "generation_config", None)
+            token_count = _count_generated_tokens(
+                generated_ids,
+                self.tokenizer.pad_token_id,
+                getattr(generation_config, "eos_token_id", self.tokenizer.eos_token_id),
+            )
+            responses = self.tokenizer.batch_decode(
+                generated_ids,
+                skip_special_tokens=skip_special_tokens,
+            )
+            on_generated_tokens(token_count)
+        else:
+            responses = self.tokenizer.batch_decode(
+                generated,
+                skip_special_tokens=skip_special_tokens,
+            )
+        return responses
 
     def get_responses_batched(
         self,
         prompts: list[Prompt],
         skip_special_tokens: bool = False,
+        *,
+        description: str = "Responses",
     ) -> list[str]:
         responses = []
 
-        for batch in batchify(prompts, self.settings.batch_size):
-            responses.extend(
-                self.get_responses(
-                    batch,
-                    skip_special_tokens=skip_special_tokens,
-                )
-            )
+        with work_progress(
+            description, len(prompts), "prompts", token_rate=True
+        ) as advance:
+            for batch in batchify(prompts, self.settings.batch_size):
+                if advance is None:
+                    batch_responses = self.get_responses(
+                        batch, skip_special_tokens=skip_special_tokens
+                    )
+                else:
+                    batch_responses = self.get_responses(
+                        batch,
+                        skip_special_tokens=skip_special_tokens,
+                        on_generated_tokens=partial(advance, len(batch)),
+                    )
+                responses.extend(batch_responses)
 
         return responses
 
@@ -781,13 +842,16 @@ class Model:
     ) -> Tensor:
         residuals = []
 
-        for batch in batchify(prompts, self.settings.batch_size):
-            residuals.append(
-                self.get_residuals(
-                    batch,
-                    winsorization_quantile=winsorization_quantile,
+        with work_progress("Residuals", len(prompts), "prompts") as advance:
+            for batch in batchify(prompts, self.settings.batch_size):
+                residuals.append(
+                    self.get_residuals(
+                        batch,
+                        winsorization_quantile=winsorization_quantile,
+                    )
                 )
-            )
+                if advance is not None:
+                    advance(len(batch))
 
         return torch.cat(residuals, dim=0)
 
@@ -802,21 +866,24 @@ class Model:
         running_sum = None
         total_count = 0
 
-        for batch in batchify(prompts, self.settings.batch_size):
-            batch_residuals = self.get_residuals(
-                batch,
-                winsorization_quantile=winsorization_quantile,
-            )
+        with work_progress("Mean residuals", len(prompts), "prompts") as advance:
+            for batch in batchify(prompts, self.settings.batch_size):
+                batch_residuals = self.get_residuals(
+                    batch,
+                    winsorization_quantile=winsorization_quantile,
+                )
 
-            # Accumulate in high precision on CPU to reduce peak VRAM usage.
-            batch_sum = batch_residuals.sum(dim=0, dtype=torch.float64).cpu()
+                # Accumulate in high precision on CPU to reduce peak VRAM usage.
+                batch_sum = batch_residuals.sum(dim=0, dtype=torch.float64).cpu()
 
-            if running_sum is None:
-                running_sum = batch_sum
-            else:
-                running_sum += batch_sum
+                if running_sum is None:
+                    running_sum = batch_sum
+                else:
+                    running_sum += batch_sum
 
-            total_count += batch_residuals.shape[0]
+                total_count += batch_residuals.shape[0]
+                if advance is not None:
+                    advance(len(batch))
 
         assert running_sum is not None
 
@@ -903,14 +970,18 @@ class Model:
         # can depend on the prompt (in particular for MoE models).
         # In practice, inhomogeneous results should be very rare, but to be fully
         # generic, this logic is required.
-        module_io_batches: list[ModuleIO] = [
-            self.get_module_io(batch)
-            for batch in batchify(prompts, self.settings.batch_size)
-        ]
+        module_io_batches: list[ModuleIO] = []
+        with work_progress("Module I/O", len(prompts), "prompts") as advance:
+            for batch in batchify(prompts, self.settings.batch_size):
+                module_io_batches.append(self.get_module_io(batch))
+                if advance is not None:
+                    advance(len(batch))
 
         module_io: ModuleIO = []
 
-        for layer_index in range(len(self.get_layers())):
+        for layer_index in track_layers(
+            range(len(self.get_layers())), "Aggregate module I/O"
+        ):
             module_io.append({})
 
             for module_io_batch in module_io_batches:
@@ -948,7 +1019,10 @@ class Model:
                     # The key already exists, and replacing existing values
                     # in a dictionary while iterating over the same dictionary
                     # is safe in Python.
-                    module_io[layer_index][component][module_index] = (input, output)
+                    module_io[layer_index][component][module_index] = (
+                        input,
+                        output,
+                    )
 
         return module_io
 
@@ -984,8 +1058,11 @@ class Model:
     def get_logits_batched(self, prompts: list[Prompt]) -> Tensor:
         logits = []
 
-        for batch in batchify(prompts, self.settings.batch_size):
-            logits.append(self.get_logits(batch))
+        with work_progress("Logits", len(prompts), "prompts") as advance:
+            for batch in batchify(prompts, self.settings.batch_size):
+                logits.append(self.get_logits(batch))
+                if advance is not None:
+                    advance(len(batch))
 
         return torch.cat(logits, dim=0)
 

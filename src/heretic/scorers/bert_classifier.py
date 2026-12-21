@@ -24,6 +24,7 @@ from transformers import Pipeline, pipeline
 
 from heretic.config import DatasetSpecification, SingleDatasetSpecification
 from heretic.plugin import Context
+from heretic.progress import work_status
 from heretic.scorer import Score, Scorer
 from heretic.system import empty_cache
 from heretic.utils import (
@@ -275,10 +276,11 @@ class BERTClassifier(Scorer):
             # since such formatting can degrade the predictions of such models.
             inputs = responses
 
-        results = cast(Pipeline, self.pipeline)(
-            inputs,
-            batch_size=self.settings.batch_size,
-            truncation=True,
-            max_length=self.settings.max_length,
-        )
+        with work_status("Classifying responses"):
+            results = cast(Pipeline, self.pipeline)(
+                inputs,
+                batch_size=self.settings.batch_size,
+                truncation=True,
+                max_length=self.settings.max_length,
+            )
         return [result["label"] for result in results]

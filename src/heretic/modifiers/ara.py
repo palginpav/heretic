@@ -23,6 +23,7 @@ from torch.optim import LBFGS
 
 from heretic.config import DatasetSpecification, SingleDatasetSpecification
 from heretic.modifier import Context, Modifier, Serializable
+from heretic.progress import track_layers
 from heretic.utils import format_dataset_specification, print
 
 
@@ -259,9 +260,10 @@ class ARA(Modifier[Parameters]):
         # Generating on the CPU keeps A independent of the device and the global RNG state.
         generator = torch.Generator().manual_seed(cast(int, self.heretic_settings.seed))
 
-        for layer_index in range(
-            parameters.start_layer_index,
-            parameters.end_layer_index,
+        for layer_index in track_layers(
+            range(parameters.start_layer_index, parameters.end_layer_index),
+            "ARA",
+            enabled=not self.settings.print_loss,
         ):
             for component, modules in model.get_layer_modules(layer_index).items():
                 for module_index, module in enumerate(modules):

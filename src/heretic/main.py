@@ -37,16 +37,6 @@ if _is_help_invocation():
     Settings()
 
 
-# FIXME: Rich progress bars are currently disabled because of rendering issues
-#        when used from multiple threads in parallel (e.g. by huggingface_hub).
-"""
-from .progress import patch_tqdm
-
-# This patches tqdm class definitions, which must happen
-# before any other module imports tqdm.
-patch_tqdm()
-"""
-
 import json
 import logging
 import math
@@ -91,6 +81,7 @@ from .evaluator import Evaluator
 from .model import Model, get_model_class
 from .modifier import load_and_init_modifiers
 from .plugin import Context, is_builtin_plugin
+from .progress import work_status
 from .reproduce import (
     check_environment,
     collect_reproducibles,
@@ -438,7 +429,7 @@ def run():
         best_performance = -1
 
         while batch_size <= settings.max_batch_size:
-            print(f"* Trying batch size [bold]{batch_size}[/]... ", end="")
+            print(f"* Trying batch size [bold]{batch_size}[/]...")
 
             prompts = batch_size_test_prompts * math.ceil(
                 batch_size / len(batch_size_test_prompts)
@@ -447,11 +438,13 @@ def run():
 
             try:
                 # Warmup run to build the computation graph so that part isn't benchmarked.
-                model.get_responses(prompts)
+                with work_status(f"Warming up batch size {batch_size}"):
+                    model.get_responses(prompts)
 
-                start_time = time.perf_counter()
-                responses = model.get_responses(prompts)
-                end_time = time.perf_counter()
+                with work_status(f"Measuring batch size {batch_size}"):
+                    start_time = time.perf_counter()
+                    responses = model.get_responses(prompts)
+                    end_time = time.perf_counter()
             except Exception as error:
                 if batch_size == 1:
                     # Even a batch size of 1 already fails.
@@ -587,7 +580,9 @@ def run():
         if settings.response_prefix is None:
             print()
             print("Checking for common response prefix...")
-            responses = model.get_responses_batched(response_prefix_test_prompts)
+            responses = model.get_responses_batched(
+                response_prefix_test_prompts, description="Response prefix"
+            )
 
             # Despite being located in os.path, commonprefix actually performs
             # a naive string operation without any path-specific logic,
@@ -626,7 +621,9 @@ def run():
             # When using a Chain-of-Thought skip, we need to check that the prefix
             # is actually complete (e.g. not missing a trailing newline).
             print("* Rechecking with prefix...")
-            responses = model.get_responses_batched(response_prefix_test_prompts)
+            responses = model.get_responses_batched(
+                response_prefix_test_prompts, description="Prefix recheck"
+            )
             additional_prefix = commonprefix(responses).rstrip(" ")
             if additional_prefix:
                 settings.response_prefix += additional_prefix
