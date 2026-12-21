@@ -11,12 +11,22 @@ heretic="$root/.venv/bin/heretic"
 usage() {
     cat <<'HELP'
 Usage:
-  ./run.sh [--dry-run] MODEL [HERETIC_OPTIONS...]
-  ./run.sh [--dry-run] --target MODEL [HERETIC_OPTIONS...]
+  ./run.sh [--dry-run] [--fast|--benchmark|--benchmark-long] MODEL [HERETIC_OPTIONS...]
+  ./run.sh [--dry-run] [--fast|--benchmark|--benchmark-long] --target MODEL [HERETIC_OPTIONS...]
   ./run.sh --help
 
 MODEL is a local model directory or a Hugging Face model ID.
 All model invocations use run-on-v100. --dry-run prints the command only.
+--fast enables local Quokka Volta decode kernels, defaults to batch size 8
+and a fixed closing thinking tag (skipping automatic response-prefix discovery).
+Explicit --batch-size and --response-prefix override these defaults.
+--benchmark compares original and fast Quokka decoding offline at batches 1/2/4/8,
+with 8 generated tokens per prompt, and saves .cache/quokka/benchmark.json.
+--benchmark-long tests batches 8/16/24/32 with 32 generated tokens per prompt
+and saves .cache/quokka/benchmark-long.json. Both benchmarks record throughput,
+output agreement and peak GPU memory, then exit.
+The three profiles are mutually exclusive and require the local
+models/Matilda-Quokka-1-40B directory.
 HELP
 }
 
@@ -29,9 +39,13 @@ model=
 args=()
 show_help=0
 dry_run=0
+profile=
 while (( $# )); do
     case $1 in
         --dry-run) dry_run=1; shift; continue ;;
+        --fast|--benchmark|--benchmark-long)
+            [[ -z $profile || $profile == "${1#--}" ]] || fail "--fast, --benchmark and --benchmark-long are mutually exclusive"
+            profile=${1#--}; shift; continue ;;
         -h|--help) show_help=1; shift; continue ;;
         --target|--model)
             if [[ -z ${2:-} || $2 == -* ]]; then
@@ -57,6 +71,7 @@ done
 cache="$root/.cache"
 # Scope preapproved model code to this invocation's selected local directory.
 unset HERETIC_TRUSTED_MODEL_PATH
+unset HERETIC_QUOKKA_MODE
 # Explicit assignments inside the adapter survive sudo's environment filtering.
 project_env=(
     "PATH=$root/.venv/bin:/usr/bin:$PATH"
@@ -93,11 +108,36 @@ fi
 
 if [[ $model == "$root/models/Matilda-Quokka-1-40B" && -d $model ]]; then
     project_env+=("HERETIC_TRUSTED_MODEL_PATH=$model")
+elif [[ -n $profile ]]; then
+    fail "--$profile requires the canonical local model $root/models/Matilda-Quokka-1-40B"
 fi
 
 # Use Quokka's PyTorch fallback on Volta without fetching optional Hub kernels.
-if [[ -f "$model/modeling_quokka.py" || $model == Maincode/Matilda-Quokka-1-40B ]]; then
+if [[ -n $profile ]]; then
+    project_env+=("HERETIC_QUOKKA_MODE=$profile" "USE_HUB_KERNELS=0")
+elif [[ -f "$model/modeling_quokka.py" || $model == Maincode/Matilda-Quokka-1-40B ]]; then
     project_env+=("USE_HUB_KERNELS=${USE_HUB_KERNELS:-0}")
+fi
+
+if [[ $profile == benchmark || $profile == benchmark-long ]]; then
+    project_env+=("HF_HUB_OFFLINE=1" "HF_DATASETS_OFFLINE=1")
+fi
+
+if [[ -n $profile ]]; then
+    has_batch_size=0
+    has_response_prefix=0
+    for arg in "${args[@]}"; do
+        case $arg in
+            --batch-size|--batch-size=*) has_batch_size=1 ;;
+            --response-prefix|--response-prefix=*) has_response_prefix=1 ;;
+        esac
+    done
+    if [[ $profile == fast && $has_batch_size == 0 ]]; then
+        args+=(--batch-size 8)
+    fi
+    if (( ! has_response_prefix )); then
+        args+=(--response-prefix $'</think>\n\n')
+    fi
 fi
 
 # PATH lookup must find the stand adapter before any execution of Heretic.

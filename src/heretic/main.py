@@ -78,7 +78,7 @@ from .config import (
     QuantizationMethod,
 )
 from .evaluator import Evaluator
-from .model import Model, get_model_class
+from .model import QUOKKA_MODE_ENV, Model, get_model_class, quokka_mode
 from .modifier import load_and_init_modifiers
 from .plugin import Context, is_builtin_plugin
 from .progress import work_status
@@ -236,6 +236,21 @@ def run():
         )
         return
 
+    profile = quokka_mode(settings.model)
+    if os.environ.get(QUOKKA_MODE_ENV) and profile is None:
+        raise RuntimeError(
+            "Quokka profiles require run.sh and the trusted local Quokka on V100."
+        )
+    if profile and (
+        settings.collect_reproducibles is not None or settings.reproduce is not None
+    ):
+        raise RuntimeError(
+            "Quokka profiles cannot be combined with reproducibility modes."
+        )
+    benchmark_mode = profile in ("benchmark", "benchmark-long")
+    if benchmark_mode and settings.evaluate_model is not None:
+        raise RuntimeError("Quokka benchmark does not accept an evaluation model.")
+
     if settings.collect_reproducibles is not None:
         collect_reproducibles(settings.collect_reproducibles)
         return
@@ -308,6 +323,12 @@ def run():
 
     # Silence the warning about multivariate TPE being experimental.
     warnings.filterwarnings("ignore", category=ExperimentalWarning)
+
+    if benchmark_mode:
+        from .quokka_benchmark import run_benchmark
+
+        run_benchmark(Model(settings), long=profile == "benchmark-long")
+        return
 
     os.makedirs(settings.study_checkpoint_dir, exist_ok=True)
 
@@ -401,10 +422,25 @@ def run():
             settings = Settings.model_validate_init_only(
                 json.loads(existing_study.user_attrs["settings"]), settings
             )
+            if profile == "fast":
+                print("* Continuing with settings from the saved checkpoint.")
         elif action == "restart":
             os.unlink(study_checkpoint_file)
             backend = JournalFileBackend(study_checkpoint_file, lock_obj=lock_obj)
             storage = JournalStorage(backend)
+
+    if profile == "fast":
+        print("Quokka fast mode: local Volta decode kernels where supported.")
+        print(f"* Batch size: [bold]{settings.batch_size}[/] (0 = automatic)")
+        print(
+            f"* Response prefix: [bold]{escape(repr(settings.response_prefix))}[/] (None = automatic)"
+        )
+        if settings.response_prefix is not None:
+            print("* Automatic response-prefix discovery will be skipped.")
+        if settings.offload_outputs_to_cpu:
+            print(
+                "* CPU offload remains enabled; GPU cache cleanup occurs after batched residuals and logits."
+            )
 
     model = Model(settings)
     print()

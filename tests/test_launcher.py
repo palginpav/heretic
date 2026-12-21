@@ -215,11 +215,121 @@ sys.exit(int(os.environ.get("FAKE_HERETIC_EXIT", "0")))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn("HERETIC_TRUSTED_MODEL_PATH", self.read_invocation()["env"])
 
+    def test_quokka_fast_defaults_and_cli_overrides(self) -> None:
+        trusted = self.project / "models" / "Matilda-Quokka-1-40B"
+        trusted.mkdir(parents=True)
+        alias = self.caller / "quokka alias"
+        alias.symlink_to(trusted, target_is_directory=True)
+        self.env["USE_HUB_KERNELS"] = "1"
+
+        result = self.invoke("--fast", "./quokka alias")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        invocation = self.read_invocation()
+        self.assertEqual(
+            invocation["argv"],
+            [
+                "--model",
+                str(trusted),
+                "--batch-size",
+                "8",
+                "--response-prefix",
+                "</think>\n\n",
+            ],
+        )
+        self.assertEqual(invocation["env"]["HERETIC_QUOKKA_MODE"], "fast")
+        self.assertEqual(invocation["env"]["HERETIC_TRUSTED_MODEL_PATH"], str(trusted))
+        self.assertEqual(invocation["env"]["HERETIC_REQUIRE_V100"], "1")
+        self.assertEqual(invocation["env"]["USE_HUB_KERNELS"], "0")
+
+        for overrides in (
+            ("--batch-size", "2", "--response-prefix", ""),
+            ("--batch-size=0", "--response-prefix=Chosen prefix"),
+        ):
+            result = self.invoke(str(trusted), "--fast", *overrides)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                self.read_invocation()["argv"], ["--model", str(trusted), *overrides]
+            )
+
+    def test_quokka_benchmark_is_offline_and_guarded(self) -> None:
+        trusted = self.project / "models" / "Matilda-Quokka-1-40B"
+        trusted.mkdir(parents=True)
+        self.env["HF_HUB_OFFLINE"] = "0"
+        self.env["USE_HUB_KERNELS"] = "1"
+        for mode in ("benchmark", "benchmark-long"):
+            result = self.invoke(f"--{mode}", str(trusted))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            invocation = self.read_invocation()
+            self.assertEqual(
+                invocation["argv"],
+                ["--model", str(trusted), "--response-prefix", "</think>\n\n"],
+            )
+            for variable, value in {
+                "HERETIC_QUOKKA_MODE": mode,
+                "HERETIC_REQUIRE_V100": "1",
+                "HERETIC_TRUSTED_MODEL_PATH": str(trusted),
+                "USE_HUB_KERNELS": "0",
+                "HF_HUB_OFFLINE": "1",
+                "HF_DATASETS_OFFLINE": "1",
+            }.items():
+                self.assertEqual(invocation["env"][variable], value)
+
+    def test_quokka_profiles_fail_for_untrusted_models_or_conflicting_flags(
+        self,
+    ) -> None:
+        trusted = self.project / "models" / "Matilda-Quokka-1-40B"
+        trusted.mkdir(parents=True)
+        decoy = self.caller / trusted.name
+        decoy.mkdir()
+        for flag in ("--fast", "--benchmark", "--benchmark-long"):
+            for target in (str(decoy), "./My Model", "Maincode/Matilda-Quokka-1-40B"):
+                result = self.invoke(flag, target)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("requires the canonical local model", result.stderr)
+                self.assert_no_execution()
+
+        for first, second in (
+            ("--fast", "--benchmark"),
+            ("--fast", "--benchmark-long"),
+            ("--benchmark", "--benchmark-long"),
+        ):
+            result = self.invoke(first, str(trusted), second)
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn("mutually exclusive", result.stderr)
+            self.assert_no_execution()
+
+        trusted.rmdir()
+        trusted.symlink_to(decoy, target_is_directory=True)
+        self.assertEqual(self.invoke("--fast", str(trusted)).returncode, 2)
+        self.assert_no_execution()
+
+    def test_quokka_profile_is_not_inherited_and_dry_run_does_not_execute(self) -> None:
+        trusted = self.project / "models" / "Matilda-Quokka-1-40B"
+        trusted.mkdir(parents=True)
+        self.env["HERETIC_QUOKKA_MODE"] = "fast"
+        result = self.invoke("--dry-run", "--fast", str(trusted))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("HERETIC_QUOKKA_MODE=fast", result.stdout)
+        self.assertIn("--batch-size 8", result.stdout)
+        self.assert_no_execution()
+
+        for target in (str(trusted), "./My Model"):
+            result = self.invoke(target)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            invocation = self.read_invocation()
+            self.assertNotIn("HERETIC_QUOKKA_MODE", invocation["env"])
+            self.assertEqual(
+                invocation["argv"],
+                ["--model", str(trusted if target == str(trusted) else self.model)],
+            )
+
     def test_help_runs_locally_with_no_adapter(self) -> None:
         self.adapter.unlink()
         result = self.invoke("--help")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("--dry-run", result.stdout)
+        self.assertIn("--benchmark-long", result.stdout)
+        self.assertIn("batch size 8", result.stdout)
         self.assertFalse(self.adapter_log.exists())
         self.assertEqual(self.read_invocation()["argv"], ["--help"])
 

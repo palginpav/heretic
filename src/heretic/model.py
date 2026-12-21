@@ -3,7 +3,7 @@
 
 import os
 from collections.abc import Callable
-from contextlib import suppress
+from contextlib import AbstractContextManager, nullcontext, suppress
 from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
@@ -36,6 +36,23 @@ from .progress import track_layers, work_progress, work_status
 from .system import empty_cache
 from .utils import Prompt, batchify, format_exception, print
 from .v100 import check_v100_placement, require_v100, v100_dtypes, v100_required
+
+QUOKKA_MODE_ENV = "HERETIC_QUOKKA_MODE"
+QUOKKA_MODEL_PATH = Path(__file__).resolve().parents[2] / "models/Matilda-Quokka-1-40B"
+
+
+def quokka_mode(model: str) -> str | None:
+    """Enable a profile only for the launcher's exact, trusted local model."""
+    mode = os.environ.get(QUOKKA_MODE_ENV)
+    if mode not in ("fast", "benchmark", "benchmark-long") or not v100_required():
+        return None
+    if (
+        model == str(QUOKKA_MODEL_PATH) == os.environ.get("HERETIC_TRUSTED_MODEL_PATH")
+        and QUOKKA_MODEL_PATH.is_dir()
+        and QUOKKA_MODEL_PATH.resolve() == QUOKKA_MODEL_PATH
+    ):
+        return mode
+    return None
 
 
 def _count_generated_tokens(
@@ -640,6 +657,22 @@ class Model:
             result.append({"role": "user", "content": "\n\n".join(pending)})
         return result
 
+    def _fast_quokka(self) -> bool:
+        return (
+            os.environ.get(QUOKKA_MODE_ENV) == "fast"
+            and quokka_mode(self.settings.model) == "fast"
+        )
+
+    def _decode_context(
+        self, max_new_tokens: int | None = None
+    ) -> AbstractContextManager[Any]:
+        # A single generated token uses prefill only, with no cached decode step.
+        if max_new_tokens != 1 and self._fast_quokka():
+            from .quokka_kernels import fast_decode
+
+            return fast_decode(self.model)
+        return nullcontext()
+
     def generate(
         self,
         prompts: list[Prompt],
@@ -684,12 +717,13 @@ class Model:
 
         # FIXME: The type checker has been disabled here because of the extremely complex
         #        interplay between different generate() signatures and dynamic delegation.
-        outputs = self.model.generate(
-            **inputs,
-            **kwargs,
-            pad_token_id=self.tokenizer.pad_token_id,
-            do_sample=False,  # Use greedy decoding to ensure deterministic outputs.
-        )  # ty:ignore[call-non-callable]
+        with self._decode_context(kwargs.get("max_new_tokens")):
+            outputs = self.model.generate(
+                **inputs,
+                **kwargs,
+                pad_token_id=self.tokenizer.pad_token_id,
+                do_sample=False,  # Use greedy decoding to ensure deterministic outputs.
+            )  # ty:ignore[call-non-callable]
 
         return inputs, outputs
 
@@ -831,7 +865,8 @@ class Model:
 
         if self.settings.offload_outputs_to_cpu:
             residuals = residuals.cpu()
-            empty_cache()
+            if not self._fast_quokka():
+                empty_cache()
 
         return residuals
 
@@ -853,6 +888,8 @@ class Model:
                 if advance is not None:
                     advance(len(batch))
 
+        if self._fast_quokka() and self.settings.offload_outputs_to_cpu:
+            empty_cache()
         return torch.cat(residuals, dim=0)
 
     def get_residuals_mean(
@@ -887,6 +924,8 @@ class Model:
 
         assert running_sum is not None
 
+        if self._fast_quokka() and self.settings.offload_outputs_to_cpu:
+            empty_cache()
         return (running_sum / total_count).to(torch.float32)
 
     def get_module_io(
@@ -1051,7 +1090,8 @@ class Model:
         if self.settings.offload_outputs_to_cpu:
             del outputs
             logits = logits.cpu()
-            empty_cache()
+            if not self._fast_quokka():
+                empty_cache()
 
         return logits
 
@@ -1064,6 +1104,8 @@ class Model:
                 if advance is not None:
                     advance(len(batch))
 
+        if self._fast_quokka() and self.settings.offload_outputs_to_cpu:
+            empty_cache()
         return torch.cat(logits, dim=0)
 
     def stream_chat_response(self, chat: list[dict[str, str]]) -> str:
@@ -1096,11 +1138,12 @@ class Model:
 
         # FIXME: The type checker has been disabled here because of the extremely complex
         #        interplay between different generate() signatures and dynamic delegation.
-        outputs = self.model.generate(
-            **inputs,
-            streamer=streamer,
-            max_new_tokens=4096,
-        )  # ty:ignore[call-non-callable]
+        with self._decode_context():
+            outputs = self.model.generate(
+                **inputs,
+                streamer=streamer,
+                max_new_tokens=4096,
+            )  # ty:ignore[call-non-callable]
 
         # This cast is valid because str is the return type
         # when passing a sequence of token IDs.
