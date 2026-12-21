@@ -25,7 +25,7 @@ All in an afternoon, on your gaming PC.
 ## Fork quick start
 
 This fork adds a V100 launcher, optional Volta decode kernels for Matilda
-Quokka 1 40B, terminal progress reporting and three model editing presets.
+Quokka 1 40B, terminal progress reporting and model editing presets.
 For local development, install from this checkout with `uv` and Python 3.12.
 
 ```sh
@@ -50,6 +50,7 @@ before placing model files there.
 | [`--ara-fast`](docs/ara-acceleration.md) | Fit independent projections in parallel and keep full trial evaluations. |
 | [`--ara-turbo`](docs/ara-acceleration.md#ara-turbo-selection) | Screen candidates in two rounds and fully evaluate the finalists. |
 | [`--spar`](docs/sparbliteration.md) | Compare up to six sparse edits with Heretic's scorers. |
+| [`--spar-opt`](docs/spar-opt.md) | Search sparse edits with 100 adaptive Optuna trials and separate checkpoints. |
 
 Both accelerated ARA presets enable `--fast` automatically on local Quokka.
 The [decode benchmarks](docs/v100.md#offline-decode-benchmarks) measure
@@ -188,9 +189,9 @@ Heretic also has modifier plugins, which are described in
 
 Heretic evaluates edits proposed by a [modifier](/src/heretic/modifier.py)
 using [configurable scores](#controlling-what-heretic-does-using-scorer-plugins).
-The default ARA search and ARA Fast use the TPE sampler from
+The default ARA search, ARA Fast and SparOpt use the TPE sampler from
 [Optuna](https://optuna.org/). ARA Turbo screens a seeded sample of proposals.
-Sparbliteration uses a fixed set of recipes.
+The `--spar` Sparbliteration preset uses a fixed set of recipes.
 
 * **Arbitrary-Rank Ablation (ARA)**[^4]: This is the default modifier, and was
   specifically developed for use in Heretic. You can find an overview of how ARA
@@ -208,6 +209,8 @@ Sparbliteration uses a fixed set of recipes.
   with six fixed candidate recipes and Heretic's native scoring and export.
   See the [Sparbliteration guide](/docs/sparbliteration.md) for configuration,
   supported architectures, and the local Quokka launcher.
+  The separate [SparOpt preset](/docs/spar-opt.md) searches sparse edit strength,
+  allocation, and layer windows and evaluates the resulting Pareto front.
 
 [^4]: *Weidmann 2026.* A preprint explaining the technique will be available soon.
 [^5]: *[Arditi et al. 2024](https://arxiv.org/abs/2406.11717)*
