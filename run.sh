@@ -11,8 +11,8 @@ heretic="$root/.venv/bin/heretic"
 usage() {
     cat <<'HELP'
 Usage:
-  ./run.sh [--dry-run] [--ara-fast|--ara-turbo|--spar] [--fast|--benchmark|--benchmark-long] MODEL [HERETIC_OPTIONS...]
-  ./run.sh [--dry-run] [--ara-fast|--ara-turbo|--spar] [--fast|--benchmark|--benchmark-long] --target MODEL [HERETIC_OPTIONS...]
+  ./run.sh [--dry-run] [--ara-fast|--ara-turbo|--spar|--spar-opt] [--fast|--benchmark|--benchmark-long] MODEL [HERETIC_OPTIONS...]
+  ./run.sh [--dry-run] [--ara-fast|--ara-turbo|--spar|--spar-opt] [--fast|--benchmark|--benchmark-long] --target MODEL [HERETIC_OPTIONS...]
   ./run.sh --help
 
 MODEL is a local model directory or a Hugging Face model ID.
@@ -23,6 +23,8 @@ These modes have separate checkpoints and activate --fast on local Quokka
 with batch size 32. Use --batch-size 0 to tune for a 100-prompt evaluation.
 --spar uses Sparbliteration with up to six fixed candidates and separate checkpoints.
 It can be combined with --fast, but not with either benchmark.
+--spar-opt optimizes sparse edits using 100 Optuna trials with separate checkpoints.
+It can be combined with --fast and is exclusive with --spar, ARA and benchmarks.
 --fast enables local Quokka Volta decode kernels, defaults to batch size 8
 and a fixed closing thinking tag (skipping automatic response-prefix discovery).
 Explicit --batch-size and --response-prefix override these defaults.
@@ -46,12 +48,14 @@ args=()
 show_help=0
 dry_run=0
 spar=0
+spar_opt=0
 ara=
 profile=
 while (( $# )); do
     case $1 in
         --dry-run) dry_run=1; shift; continue ;;
         --spar) spar=1; shift; continue ;;
+        --spar-opt) spar_opt=1; shift; continue ;;
         --ara-fast|--ara-turbo)
             [[ -z $ara || $ara == "${1#--ara-}" ]] || fail "--ara-fast and --ara-turbo are mutually exclusive"
             ara=${1#--ara-}; shift; continue ;;
@@ -85,6 +89,7 @@ cache="$root/.cache"
 unset HERETIC_TRUSTED_MODEL_PATH
 unset HERETIC_QUOKKA_MODE
 unset HERETIC_SPAR_MODE
+unset HERETIC_SPAR_OPT_MODE
 unset HERETIC_ARA_MODE
 # Explicit assignments inside the adapter survive sudo's environment filtering.
 project_env=(
@@ -123,6 +128,13 @@ if (( spar )); then
     [[ $profile != benchmark && $profile != benchmark-long ]] || fail "--spar cannot be combined with --benchmark or --benchmark-long"
     [[ -f $root/config.spar.toml ]] || fail "Missing $root/config.spar.toml"
     project_env+=("HERETIC_CONFIG_FILE=$root/config.spar.toml" "HERETIC_SPAR_MODE=1")
+fi
+if (( spar_opt )); then
+    [[ -z $ara ]] || fail "--spar-opt cannot be combined with --ara-$ara"
+    (( ! spar )) || fail "--spar-opt cannot be combined with --spar"
+    [[ $profile != benchmark && $profile != benchmark-long ]] || fail "--spar-opt cannot be combined with a benchmark"
+    [[ -f $root/config.spar-opt.toml ]] || fail "Missing $root/config.spar-opt.toml"
+    project_env+=("HERETIC_CONFIG_FILE=$root/config.spar-opt.toml" "HERETIC_SPAR_OPT_MODE=1")
 fi
 # Resolve existing local directories from the caller's working directory.
 if [[ -d $model ]]; then

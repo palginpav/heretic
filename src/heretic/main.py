@@ -37,6 +37,7 @@ if _is_help_invocation():
     Settings()
 
 
+import hashlib
 import json
 import logging
 import math
@@ -111,8 +112,11 @@ from .v100 import require_v100
 
 if TYPE_CHECKING:
     from .modifiers.ara import Parameters as ARAParameters
+    from .modifiers.spar_opt import Parameters as SparOptParameters
+    from .modifiers.spar_opt import SparOpt
 
 _SPAR_PLUGIN = "heretic.modifiers.sparbliteration.Sparbliteration"
+_SPAR_OPT_PLUGIN = "heretic.modifiers.spar_opt.SparOpt"
 _ARA_PROFILES = {
     "heretic.modifiers.ara_accel.FastARA": "fast",
     "heretic.modifiers.ara_accel.TurboARA": "turbo",
@@ -148,13 +152,22 @@ def _uses_sparbliteration(settings: Settings) -> bool:
     return any(config.plugin == _SPAR_PLUGIN for config in settings.modifiers)
 
 
+def _uses_spar_opt(settings: Settings) -> bool:
+    return any(
+        config.plugin == _SPAR_OPT_PLUGIN
+        for config in getattr(settings, "modifiers", ())
+    )
+
+
 def _study_checkpoint_file(settings: Settings) -> str:
     model_key = "".join(
         c if (c.isalnum() or c in ["_", "-"]) else "--" for c in settings.model
     )
     # Keep existing ARA checkpoint paths and disambiguate Sparbliteration
     # even when using a custom configuration in the ordinary directory.
-    if _uses_sparbliteration(settings):
+    if _uses_spar_opt(settings):
+        model_key += "--spar-opt"
+    elif _uses_sparbliteration(settings):
         model_key += "--sparbliteration"
     elif mode := _ara_mode(settings):
         model_key += f"--ara-{mode}"
@@ -162,18 +175,23 @@ def _study_checkpoint_file(settings: Settings) -> str:
 
 
 def _validate_checkpoint_identity(saved: str | None, requested: Settings) -> None:
+    requested_isolated = (
+        _uses_sparbliteration(requested)
+        or _uses_spar_opt(requested)
+        or _ara_mode(requested)
+    )
     if saved is None:
-        if _uses_sparbliteration(requested) or _ara_mode(requested):
+        if requested_isolated:
             raise ValueError(
                 "Checkpoint has no recorded settings. Use a separate study_checkpoint_dir."
             )
         return
     stored = json.loads(saved)
     isolated = any(
-        config.get("plugin") in {_SPAR_PLUGIN, *_ARA_PROFILES}
+        config.get("plugin") in {_SPAR_PLUGIN, _SPAR_OPT_PLUGIN, *_ARA_PROFILES}
         for config in stored.get("modifiers", [])
     )
-    if isolated or _uses_sparbliteration(requested) or _ara_mode(requested):
+    if isolated or requested_isolated:
         restored = Settings.model_validate_init_only(stored, requested)
         if (
             restored.modifiers != requested.modifiers
@@ -183,6 +201,110 @@ def _validate_checkpoint_identity(saved: str | None, requested: Settings) -> Non
                 "Checkpoint belongs to another model or modifier. "
                 "Use a separate study_checkpoint_dir."
             )
+
+
+def _terminal_trial_count(study: optuna.Study) -> int:
+    return len(
+        study.get_trials(deepcopy=False, states=(TrialState.COMPLETE, TrialState.FAIL))
+    )
+
+
+def _spar_opt_parameters_digest(data: dict[str, Any]) -> str:
+    encoded = json.dumps(data, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _validate_spar_opt_history(
+    study: optuna.Study, modifier: "SparOpt", objective_names: list[str]
+) -> None:
+    """Check persisted trial records without repeating the global support search."""
+    for trial in study.get_trials(deepcopy=False):
+        attrs = trial.user_attrs
+        try:
+            if (
+                trial.number == 0
+                and trial.system_attrs.get("fixed_params") != modifier.initial_params
+            ):
+                raise ValueError("the initial reference trial differs")
+            if "index" in attrs and (
+                type(attrs["index"]) is not int or attrs["index"] != trial.number + 1
+            ):
+                raise ValueError("invalid trial index")
+            data = attrs.get("parameters")
+            fingerprint = attrs.get("spar_opt_parameters_digest")
+            if "parameters" in attrs:
+                if not isinstance(data, dict):
+                    raise ValueError("invalid parameter record")
+                parameters = modifier.parameters_class.from_dict(data)
+                sampled = parameters.to_dict()
+                del sampled["selected_columns"]
+                del sampled["support_digest"]
+                if sampled != trial.params:
+                    raise ValueError("sampled parameters differ from the stored edit")
+                if (
+                    "spar_opt_parameters_digest" in attrs
+                    and fingerprint != _spar_opt_parameters_digest(data)
+                ):
+                    raise ValueError("stored edit identity digest differs")
+            elif "spar_opt_parameters_digest" in attrs:
+                raise ValueError("edit identity digest without parameters")
+            if trial.state == TrialState.COMPLETE:
+                if data is None or fingerprint is None or attrs.get("index") is None:
+                    raise ValueError("missing trial identity")
+                if data["selected_columns"] == 0 or "spar_opt_invalid" in attrs:
+                    raise ValueError("invalid edit marked complete")
+                records = attrs["scores"]
+                scores = {
+                    record["name"]: record["score"]["value"] for record in records
+                }
+                if (
+                    trial.values != [scores[name] for name in objective_names]
+                    or not all(math.isfinite(value) for value in scores.values())
+                    or len(scores) != len(records)
+                    or not all(
+                        isinstance(record["score"]["rich_display"], str)
+                        for record in records
+                    )
+                ):
+                    raise ValueError("stored score records differ from the objectives")
+        except (ValueError, KeyError, TypeError, AttributeError) as error:
+            raise ValueError(
+                f"SparOpt checkpoint trial {trial.number} has malformed history: {error}. "
+                "Use a fresh study_checkpoint_dir."
+            ) from error
+
+
+def _prepare_spar_opt_study(
+    study: optuna.Study,
+    modifier: "SparOpt",
+    evaluator: Evaluator,
+    model: Model,
+    *,
+    existing: bool,
+) -> None:
+    from .ara_search import evaluation_digest
+    from .quokka_kernels import decode_profile
+
+    identities = {
+        "spar_opt_capture_digest": modifier.capture_digest,
+        "spar_opt_evaluation_digest": evaluation_digest(evaluator),
+        "spar_opt_decode_profile": decode_profile(model),
+    }
+    if existing:
+        for key, identity in identities.items():
+            if study.user_attrs.get(key) != identity:
+                raise ValueError(
+                    f"SparOpt {key.removeprefix('spar_opt_').replace('_', ' ')} changed. "
+                    "Use a fresh study_checkpoint_dir."
+                )
+        if study.directions != evaluator.get_objective_directions():
+            raise ValueError(
+                "SparOpt objective directions changed. Use a fresh study_checkpoint_dir."
+            )
+        _validate_spar_opt_history(study, modifier, evaluator.get_objective_names())
+    else:
+        for key, identity in identities.items():
+            study.set_user_attr(key, identity)
 
 
 def obtain_export_strategy(
@@ -341,6 +463,18 @@ def run():
         raise RuntimeError(
             "--spar requires the Sparbliteration modifier without a benchmark."
         )
+    requested_spar_opt = os.environ.get("HERETIC_SPAR_OPT_MODE") == "1"
+    spar_opt = _uses_spar_opt(settings)
+    if (requested_spar_opt or spar_opt) and (
+        not spar_opt
+        or len(settings.modifiers) != 1
+        or benchmark_mode
+        or requested_ara
+        or os.environ.get("HERETIC_SPAR_MODE") == "1"
+    ):
+        raise RuntimeError(
+            "--spar-opt requires the SparOpt modifier without another preset or benchmark."
+        )
 
     if settings.collect_reproducibles is not None:
         collect_reproducibles(settings.collect_reproducibles)
@@ -380,6 +514,11 @@ def run():
             raise RuntimeError(
                 "--spar requires Sparbliteration reproduction information."
             )
+        if (requested_spar_opt or spar_opt) and not _uses_spar_opt(settings):
+            raise RuntimeError("--spar-opt requires SparOpt reproduction information.")
+        spar_opt = _uses_spar_opt(settings)
+        if spar_opt and len(settings.modifiers) != 1:
+            raise RuntimeError("SparOpt requires exactly one modifier.")
 
     if settings.seed is None:
         settings.seed = random.randint(0, 2**32 - 1)
@@ -429,18 +568,17 @@ def run():
         run_benchmark(Model(settings), long=profile == "benchmark-long")
         return
 
-    os.makedirs(settings.study_checkpoint_dir, exist_ok=True)
-
     study_checkpoint_file = _study_checkpoint_file(settings)
-
-    lock_obj = JournalFileOpenLock(study_checkpoint_file)
-    backend = JournalFileBackend(study_checkpoint_file, lock_obj=lock_obj)
-    storage = JournalStorage(backend)
-
-    try:
-        existing_study = storage.get_all_studies()[0]
-    except IndexError:
-        existing_study = None
+    existing_study = None
+    if not (spar_opt and (reproduction_mode or settings.evaluate_model is not None)):
+        os.makedirs(settings.study_checkpoint_dir, exist_ok=True)
+        lock_obj = JournalFileOpenLock(study_checkpoint_file)
+        backend = JournalFileBackend(study_checkpoint_file, lock_obj=lock_obj)
+        storage = JournalStorage(backend)
+        try:
+            existing_study = storage.get_all_studies()[0]
+        except IndexError:
+            pass
 
     if (
         existing_study is not None
@@ -520,11 +658,25 @@ def run():
             return
 
         if action == "continue":
+            requested = settings
             settings = Settings.model_validate_init_only(
                 json.loads(existing_study.user_attrs["settings"]), settings
             )
+            if spar_opt:
+                # Resume the saved search configuration, while taking export/menu
+                # choices (including explicitly selecting a Pareto point) from
+                # this invocation.
+                settings.checkpoint_action = requested.checkpoint_action
+                settings.trial_index = requested.trial_index
+                settings.model_action = requested.model_action
+                settings.n_additional_trials = requested.n_additional_trials
+                settings.export_strategy = requested.export_strategy
+                if settings.seed is None:
+                    raise ValueError(
+                        "SparOpt checkpoint has no saved seed. Use a fresh study_checkpoint_dir."
+                    )
             if (
-                _uses_sparbliteration(settings) or _ara_mode(settings)
+                _uses_sparbliteration(settings) or spar_opt or _ara_mode(settings)
             ) and settings.seed is not None:
                 transformers.set_seed(settings.seed)
             if profile == "fast":
@@ -536,6 +688,11 @@ def run():
             existing_study = None
 
     ara_mode = _ara_mode(settings)
+    if spar_opt:
+        print(
+            f"SparOpt adaptive search. Checkpoint: [bold]{escape(study_checkpoint_file)}[/]"
+        )
+    retry_interrupted = ara_mode == "fast" or spar_opt
     if ara_mode is not None:
         print(
             f"ARA {ara_mode} mode. Checkpoint: [bold]{escape(study_checkpoint_file)}[/]"
@@ -852,7 +1009,7 @@ def run():
     def objective(trial: Trial) -> tuple[float, ...]:
         nonlocal trial_index
         trial_index += 1
-        if max_trials is not None or ara_mode == "fast":
+        if max_trials is not None or retry_interrupted:
             trial.set_user_attr("index", trial.number + 1)
         else:
             trial.set_user_attr("index", trial_index)
@@ -865,7 +1022,12 @@ def run():
             if finalists is None
             else finalists[trial.user_attrs["fixed_schedule_index"]]
         )
-        trial.set_user_attr("parameters", parameters.to_dict())
+        data = parameters.to_dict()
+        trial.set_user_attr("parameters", data)
+        if spar_opt:
+            trial.set_user_attr(
+                "spar_opt_parameters_digest", _spar_opt_parameters_digest(data)
+            )
 
         print()
         print(
@@ -874,6 +1036,10 @@ def run():
         print("* Parameters:")
         for name, value in modifier.render_trial_parameters(trial).items():
             print(f"  * {name} = [bold]{value}[/]")
+        if spar_opt and cast("SparOptParameters", parameters).selected_columns == 0:
+            print("[yellow]Skipping SparOpt candidate with empty support.[/]")
+            trial.set_user_attr("spar_opt_invalid", "empty support")
+            return (math.nan,) * len(directions)
         print("* Resetting model...")
         modifier.reset_model(ctx)
         print(f"* Modifying model using {modifier_name}...")
@@ -886,12 +1052,15 @@ def run():
             scores = evaluator.get_scores()
             objective_values = evaluator.get_objective_values(scores)
         except FloatingPointError as error:
-            if ara_mode is None:
+            if ara_mode is None and not spar_opt:
                 raise
+            kind = "SparOpt" if spar_opt else "ARA"
             print(
-                f"[yellow]Skipping numerically unstable ARA candidate: {escape(str(error))}[/]"
+                f"[yellow]Skipping numerically unstable {kind} candidate: {escape(str(error))}[/]"
             )
-            trial.set_user_attr("ara_invalid", str(error))
+            trial.set_user_attr(
+                "spar_opt_invalid" if spar_opt else "ara_invalid", str(error)
+            )
             return (math.nan,) * len(directions)
         if ara_mode and getattr(modifier.settings, "profile", True):
             evaluation_seconds = time.perf_counter() - evaluation_started
@@ -904,12 +1073,15 @@ def run():
         for name, score in scores:
             print(f"  * [bold]{name}:[/] [green]{score.rich_display}[/]")
 
-        if (max_trials is not None or ara_mode) and not all(
-            map(math.isfinite, objective_values)
+        if (max_trials is not None or ara_mode or spar_opt) and (
+            not all(map(math.isfinite, objective_values))
+            or (spar_opt and not all(math.isfinite(score.value) for _, score in scores))
         ):
             # Optuna marks NaN objectives as failed but accepts infinities.
             # Keep either case off the Pareto front and out of adapter export.
             print("[yellow]Skipping candidate with a non-finite objective.[/]")
+            if spar_opt:
+                trial.set_user_attr("spar_opt_invalid", "non-finite score")
             return (math.nan,) * len(objective_values)
 
         elapsed_time = time.perf_counter() - start_time
@@ -944,14 +1116,10 @@ def run():
 
     def optimize_pending_trials() -> None:
         nonlocal fixed_slots, trial_index, start_index, start_time
-        if ara_mode == "fast":
+        if retry_interrupted:
             # A user interrupt or a stale RUNNING attempt must not consume
             # the full evaluation budget. Numeric failures do count.
-            count = len(
-                study.get_trials(
-                    deepcopy=False, states=(TrialState.COMPLETE, TrialState.FAIL)
-                )
-            )
+            count = _terminal_trial_count(study)
             start_index = trial_index = count
             start_time = time.perf_counter()
             n_pending = max(0, settings.n_trials - count)
@@ -971,25 +1139,19 @@ def run():
                 # This also handles interrupts between objective evaluations.
                 pass
 
-        if ara_mode == "fast":
-            finished = (
-                len(
-                    study.get_trials(
-                        deepcopy=False, states=(TrialState.COMPLETE, TrialState.FAIL)
-                    )
-                )
-                >= settings.n_trials
-            )
+        if retry_interrupted:
+            finished = _terminal_trial_count(study) >= settings.n_trials
         elif max_trials is None:
             finished = len(study.trials) >= settings.n_trials
         else:
             finished = not remaining_fixed_slots(study.trials, trial_budget())
-        study.set_user_attr("finished", finished)
+        if not spar_opt or study.user_attrs.get("finished") != finished:
+            study.set_user_attr("finished", finished)
 
     if not reproduction_mode:
         sampler_seed = settings.seed
         if (
-            ara_mode == "fast"
+            retry_interrupted
             and existing_study is not None
             and sampler_seed is not None
         ):
@@ -1004,7 +1166,7 @@ def run():
             seed=sampler_seed,
         )
         spar = _uses_sparbliteration(settings)
-        if (spar or ara_mode) and existing_study is not None:
+        if (spar or ara_mode or spar_opt) and existing_study is not None:
             # create_study can append to a journal even when load_if_exists is
             # set. A rejected resume must leave the saved study untouched.
             study = optuna.load_study(
@@ -1025,6 +1187,14 @@ def run():
             ensure_fixed_schedule(study, candidates)
 
         write_plugin_settings_to_config()
+        if spar_opt:
+            _prepare_spar_opt_study(
+                study,
+                cast("SparOpt", modifier),
+                evaluator,
+                model,
+                existing=existing_study is not None,
+            )
         decode_identity = None
         if ara_mode is not None:
             from .quokka_kernels import decode_profile
@@ -1076,12 +1246,18 @@ def run():
             max_trials = len(finalists)
             ensure_fixed_schedule(study, [p.to_dict() for p in finalists])
             print(f"* Running full ARA evaluation for [bold]{max_trials}[/] finalists.")
-        else:
+        elif not spar_opt or existing_study is None:
             study.set_user_attr("settings", settings.model_dump_json())
-        study.set_user_attr("finished", False)
+        if spar_opt:
+            if not study.get_trials(deepcopy=False):
+                study.enqueue_trial(cast("SparOpt", modifier).initial_params)
+            if _terminal_trial_count(study) < settings.n_trials:
+                study.set_user_attr("finished", False)
+        else:
+            study.set_user_attr("finished", False)
 
         start_index = trial_index = len(study.trials)
-        if start_index > 0:
+        if start_index > 0 and (not spar_opt or existing_study is not None):
             print()
             print("Resuming existing study.")
 
@@ -1094,7 +1270,13 @@ def run():
             completed_trials = [
                 t for t in study.trials if t.state == TrialState.COMPLETE
             ]
-            if not completed_trials:
+            if not completed_trials and spar_opt:
+                if settings.trial_index is not None:
+                    raise RuntimeError(
+                        "No successful SparOpt trial is available for export."
+                    )
+                print("[yellow]No SparOpt candidates completed successfully.[/]")
+            elif not completed_trials:
                 if (max_trials is not None or ara_mode) and any(
                     t.state == TrialState.FAIL for t in study.trials
                 ):
@@ -1108,7 +1290,7 @@ def run():
 
             # Best trials isn't sorted, so sort by all the scores in non-decreasing order.
             sorted_trials = sorted(
-                study.best_trials,
+                study.best_trials if completed_trials else [],
                 key=lambda trial: tuple(
                     next(
                         (
@@ -1132,7 +1314,7 @@ def run():
                     name = score["name"]
                     value = Text.from_markup(score["score"]["rich_display"]).plain
                     score_parts.append(f"{name}: {value}")
-                if max_trials is not None:
+                if max_trials is not None or spar_opt:
                     score_parts.extend(
                         f"{name}: {value}"
                         for name, value in modifier.render_trial_parameters(
@@ -1176,16 +1358,16 @@ def run():
             )
 
             print()
-            if (max_trials is not None or ara_mode) and not study.user_attrs[
-                "finished"
-            ]:
+            if (
+                max_trials is not None or ara_mode or spar_opt
+            ) and not study.user_attrs["finished"]:
                 print("[yellow]Optimization interrupted.[/]")
             else:
                 print("[bold green]Optimization finished![/]")
             if fixed_remaining is not None:
                 print(f"* Remaining fixed candidates: [bold]{fixed_remaining}[/]")
 
-            if settings.trial_index is None:
+            if settings.trial_index is None and completed_trials:
                 print()
                 print(
                     "The following trials resulted in Pareto optimal combinations of the optimization objectives. "
@@ -1250,7 +1432,7 @@ def run():
                     if n_additional_trials == 0:
                         continue
 
-                    if ara_mode == "fast":
+                    if retry_interrupted:
                         settings.n_trials += n_additional_trials
                     elif max_trials is None:
                         settings.n_trials = len(study.trials) + n_additional_trials
@@ -1332,12 +1514,30 @@ def run():
             # to restore the previous LoRA-ified state.
             def reset_trial_model():
                 ctx = Context(settings=settings, model=model)
+                if spar_opt:
+                    # Check support identity against this capture before any
+                    # model mutation. Only a successful edit may be exported.
+                    parameters = cast(
+                        "SparOptParameters",
+                        modifier.parameters_class.from_dict(
+                            trial.user_attrs["parameters"]  # ty: ignore[unresolved-attribute]
+                        ),
+                    )
+                    if parameters.selected_columns == 0 or (
+                        not reproduction_mode
+                        and cast(FrozenTrial, trial).state != TrialState.COMPLETE
+                    ):
+                        raise ValueError(
+                            "SparOpt export requires a successful nonempty edit."
+                        )
+                    cast("SparOpt", modifier).validate_parameters(parameters)
                 print("* Resetting model...")
                 modifier.reset_model(ctx)
                 print(f"* Modifying model using {modifier_name}...")
-                parameters = modifier.parameters_class.from_dict(
-                    trial.user_attrs["parameters"]  # ty: ignore[unresolved-attribute]
-                )
+                if not spar_opt:
+                    parameters = modifier.parameters_class.from_dict(
+                        trial.user_attrs["parameters"]  # ty: ignore[unresolved-attribute]
+                    )
                 modifier.modify_model(ctx, parameters)
 
             reset_trial_model()
@@ -1671,11 +1871,14 @@ def run():
                                 # because the purpose of the journal is continuing the study with
                                 # more trials, and potentially choosing a different export strategy.
                                 current_n_trials = settings.n_trials
-                                settings.n_trials = (
-                                    len(study.trials)
-                                    if max_trials is None
-                                    else len(completed_trials)
-                                )
+                                if spar_opt:
+                                    settings.n_trials = _terminal_trial_count(study)
+                                else:
+                                    settings.n_trials = (
+                                        len(study.trials)
+                                        if max_trials is None
+                                        else len(completed_trials)
+                                    )
                                 current_export_strategy = settings.export_strategy
                                 settings.export_strategy = strategy
 
@@ -1693,7 +1896,7 @@ def run():
                                     )
                                 finally:
                                     settings.export_strategy = current_export_strategy
-                                    if max_trials is not None:
+                                    if max_trials is not None or spar_opt:
                                         settings.n_trials = current_n_trials
 
                             print(f"Model uploaded to [bold]{repo_id}[/].")

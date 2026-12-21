@@ -23,7 +23,7 @@ class LauncherTests(unittest.TestCase):
         self.project.mkdir()
         self.launcher = self.project / "run.sh"
         shutil.copy2(ROOT / "run.sh", self.launcher)
-        for preset in ("spar", "ara-fast", "ara-turbo"):
+        for preset in ("spar", "spar-opt", "ara-fast", "ara-turbo"):
             shutil.copy2(ROOT / f"config.{preset}.toml", self.project)
         self.caller = self.work / "caller"
         self.caller.mkdir()
@@ -64,7 +64,7 @@ Path({str(self.adapter_log)!r}).write_text(json.dumps(sys.argv[1:]))
 if os.environ.get("FAKE_ADAPTER_EXIT"):
     sys.exit(int(os.environ["FAKE_ADAPTER_EXIT"]))
 # Simulate sudo filtering environment variables before executing the command.
-for name in ("HERETIC_REQUIRE_V100", "TMPDIR", "HF_HOME", "CUDA_HOME", "PATH", "HERETIC_SPAR_MODE", "HERETIC_ARA_MODE"):
+for name in ("HERETIC_REQUIRE_V100", "TMPDIR", "HF_HOME", "CUDA_HOME", "PATH", "HERETIC_SPAR_MODE", "HERETIC_SPAR_OPT_MODE", "HERETIC_ARA_MODE"):
     os.environ.pop(name, None)
 os.execv(sys.argv[1], sys.argv[1:])
 """,
@@ -309,6 +309,62 @@ sys.exit(int(os.environ.get("FAKE_HERETIC_EXIT", "0")))
             self.invoke("--ara-fast", "--ara-turbo", "./My Model").returncode, 0
         )
         self.assert_no_execution()
+
+    def test_spar_opt_composes_with_fast_and_scopes_its_preset(self) -> None:
+        trusted = self.project / "models" / "Matilda-Quokka-1-40B"
+        trusted.mkdir(parents=True)
+        self.env["HERETIC_SPAR_OPT_MODE"] = "stale"
+        options = ["--batch-size", "32", "--n-trials", "100", "--response-prefix", ""]
+        result = self.invoke(
+            "--dry-run", "--spar-opt", "--fast", str(trusted), *options
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_no_execution()
+        command = shlex.split(result.stdout.splitlines()[1])
+        self.assertIn("HERETIC_SPAR_OPT_MODE=1", command)
+        self.assertIn(
+            f"HERETIC_CONFIG_FILE={self.project / 'config.spar-opt.toml'}", command
+        )
+        result = self.invoke("--spar-opt", "--fast", str(trusted), *options)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        run = self.read_invocation()
+        self.assertEqual(run["argv"], ["--model", str(trusted), *options])
+        self.assertEqual(run["env"]["HERETIC_SPAR_OPT_MODE"], "1")
+        self.assertEqual(run["env"]["HERETIC_QUOKKA_MODE"], "fast")
+        self.assertEqual(run["env"]["HERETIC_TRUSTED_MODEL_PATH"], str(trusted))
+        self.assertEqual(run["env"]["HERETIC_REQUIRE_V100"], "1")
+        self.assertEqual(run["env"]["USE_HUB_KERNELS"], "0")
+        self.assertEqual(
+            run["env"]["HERETIC_CONFIG_FILE"],
+            str(self.project / "config.spar-opt.toml"),
+        )
+        result = self.invoke("--spar-opt", str(trusted))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("HERETIC_QUOKKA_MODE", self.read_invocation()["env"])
+        self.assertEqual(self.read_invocation()["argv"], ["--model", str(trusted)])
+        self.assertEqual(self.invoke("--spar", str(trusted)).returncode, 0)
+        self.assertNotIn("HERETIC_SPAR_OPT_MODE", self.read_invocation()["env"])
+        self.assertEqual(self.read_invocation()["env"]["HERETIC_SPAR_MODE"], "1")
+        self.assertEqual(self.invoke(str(trusted)).returncode, 0)
+        self.assertNotIn("HERETIC_SPAR_OPT_MODE", self.read_invocation()["env"])
+        self.assertEqual(
+            self.read_invocation()["env"]["HERETIC_CONFIG_FILE"], "custom config.toml"
+        )
+
+    def test_spar_opt_conflicts_with_other_modifier_and_benchmark_modes(self) -> None:
+        for mode in (
+            "--spar",
+            "--ara-fast",
+            "--ara-turbo",
+            "--benchmark",
+            "--benchmark-long",
+        ):
+            for first, second in (("--spar-opt", mode), (mode, "--spar-opt")):
+                with self.subTest(first=first, second=second):
+                    result = self.invoke(first, "./My Model", second)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn("--spar-opt", result.stderr)
+                    self.assert_no_execution()
 
     def test_accelerated_ara_scopes_quokka_and_preserves_overrides(self) -> None:
         trusted = self.project / "models" / "Matilda-Quokka-1-40B"
