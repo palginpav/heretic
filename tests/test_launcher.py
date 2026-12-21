@@ -1,0 +1,288 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+import json
+import shlex
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class LauncherTests(unittest.TestCase):
+    def setUp(self) -> None:
+        cache_tmp = ROOT / ".cache" / "tmp"
+        self.assertTrue(cache_tmp.resolve().is_relative_to(ROOT))
+        cache_tmp.mkdir(parents=True, exist_ok=True)
+        temporary = tempfile.TemporaryDirectory(dir=cache_tmp)
+        self.addCleanup(temporary.cleanup)
+        self.work = Path(temporary.name)
+        self.project = self.work / "project with spaces"
+        self.project.mkdir()
+        self.launcher = self.project / "run.sh"
+        shutil.copy2(ROOT / "run.sh", self.launcher)
+        self.caller = self.work / "caller"
+        self.caller.mkdir()
+        self.model = self.caller / "My Model"
+        self.model.mkdir()
+        self.adapter_log = self.work / "adapter.json"
+        self.heretic_log = self.work / "heretic.json"
+
+        self.tools = self.work / "bin"
+        self.tools.mkdir()
+        # Only known system utilities and a fake adapter are discoverable by PATH.
+        for utility in ("bash", "dirname", "realpath", "mkdir", "cat"):
+            (self.tools / utility).symlink_to(Path("/usr/bin") / utility)
+        self.adapter = self.tools / "run-on-v100"
+        self.heretic = self.project / ".venv" / "bin" / "heretic"
+        self.heretic.parent.mkdir(parents=True)
+        self.env = {
+            "PATH": str(self.tools),
+            "CUDA_VISIBLE_DEVICES": "",
+            "HF_HUB_OFFLINE": "1",
+            "HERETIC_REQUIRE_V100": "0",
+            "HERETIC_CONFIG_FILE": "custom config.toml",
+            "CUDA_HOME": "/usr/local/cuda",
+            "CUDA_PATH": "/usr/local/cuda",
+            "TMPDIR": str(cache_tmp),
+            "XDG_CACHE_HOME": str(ROOT / ".cache"),
+            "IPYTHONDIR": str(ROOT / ".cache" / "ipython"),
+            "TRITON_HOME": str(ROOT / ".cache" / "triton"),
+            "CUDA_CACHE_PATH": str(ROOT / ".cache" / "cuda"),
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+        self.write_fake(
+            self.adapter,
+            f"""
+import json, os, sys
+from pathlib import Path
+Path({str(self.adapter_log)!r}).write_text(json.dumps(sys.argv[1:]))
+if os.environ.get("FAKE_ADAPTER_EXIT"):
+    sys.exit(int(os.environ["FAKE_ADAPTER_EXIT"]))
+# Simulate sudo filtering environment variables before executing the command.
+for name in ("HERETIC_REQUIRE_V100", "TMPDIR", "HF_HOME", "CUDA_HOME", "PATH"):
+    os.environ.pop(name, None)
+os.execv(sys.argv[1], sys.argv[1:])
+""",
+        )
+        self.write_fake(
+            self.heretic,
+            f"""
+import json, os, sys
+from pathlib import Path
+Path({str(self.heretic_log)!r}).write_text(json.dumps({{
+    "argv": sys.argv[1:], "cwd": os.getcwd(), "env": dict(os.environ),
+}}))
+sys.exit(int(os.environ.get("FAKE_HERETIC_EXIT", "0")))
+""",
+        )
+
+    def write_fake(self, path: Path, code: str) -> None:
+        path.write_text("#!/usr/bin/python3\n" + code)
+        path.chmod(0o755)
+
+    def invoke(self, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [str(self.launcher), *args],
+            cwd=self.caller,
+            env=self.env,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+
+    def read_invocation(self) -> dict:
+        return json.loads(self.heretic_log.read_text())
+
+    def assert_no_execution(self) -> None:
+        self.assertFalse(self.adapter_log.exists())
+        self.assertFalse(self.heretic_log.exists())
+
+    def test_adapter_receives_exact_arguments_and_project_environment(self) -> None:
+        result = self.invoke(
+            "./My Model", "--batch-size", "1", "--save-directory", "with spaces"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        invocation = self.read_invocation()
+        expected = [
+            "--model",
+            str(self.model),
+            "--batch-size",
+            "1",
+            "--save-directory",
+            "with spaces",
+        ]
+        self.assertEqual(invocation["argv"], expected)
+        self.assertEqual(invocation["cwd"], str(self.project))
+        adapter_args = json.loads(self.adapter_log.read_text())
+        self.assertEqual(adapter_args[0], "/usr/bin/env")
+        self.assertIn("HERETIC_REQUIRE_V100=1", adapter_args)
+        self.assertEqual(
+            adapter_args[-len(expected) - 1 :], [str(self.heretic), *expected]
+        )
+        environment = invocation["env"]
+        self.assertEqual(environment["HERETIC_REQUIRE_V100"], "1")
+        self.assertEqual(environment["HERETIC_CONFIG_FILE"], "custom config.toml")
+        self.assertEqual(environment["CUDA_HOME"], "/usr")
+        self.assertEqual(environment["CUDA_PATH"], "/usr")
+        self.assertEqual(
+            environment["PATH"].split(":")[:2], [str(self.heretic.parent), "/usr/bin"]
+        )
+        cache = self.project / ".cache"
+        for variable, relative in {
+            "XDG_CACHE_HOME": ".",
+            "HF_HOME": "huggingface",
+            "HF_HUB_CACHE": "huggingface/hub",
+            "HF_DATASETS_CACHE": "huggingface/datasets",
+            "TORCH_HOME": "torch",
+            "TRITON_HOME": "triton",
+            "CUDA_CACHE_PATH": "cuda",
+            "IPYTHONDIR": "ipython",
+            "TMPDIR": "tmp",
+            "TMP": "tmp",
+            "TEMP": "tmp",
+        }.items():
+            with self.subTest(variable=variable):
+                self.assertEqual(environment[variable], str(cache / relative))
+        self.assertTrue((cache / "tmp").is_dir())
+
+    def test_target_forms_and_hugging_face_ids(self) -> None:
+        for target in (
+            ("--target", "org/model"),
+            ("--target=org/model",),
+            ("--model", "org/model"),
+            ("--model=org/model",),
+            ("org/model",),
+        ):
+            with self.subTest(target=target):
+                result = self.invoke(*target, "--quantization", "bnb_4bit")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(
+                    self.read_invocation()["argv"],
+                    ["--model", "org/model", "--quantization", "bnb_4bit"],
+                )
+
+    def test_quokka_kernel_default_is_scoped_and_overridable(self) -> None:
+        self.assertEqual(self.invoke("./My Model").returncode, 0)
+        self.assertNotIn("USE_HUB_KERNELS", self.read_invocation()["env"])
+        (self.model / "modeling_quokka.py").touch()
+        for target in ("./My Model", "Maincode/Matilda-Quokka-1-40B"):
+            result = self.invoke("--target", target)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("USE_HUB_KERNELS=0", json.loads(self.adapter_log.read_text()))
+            self.assertEqual(self.read_invocation()["env"]["USE_HUB_KERNELS"], "0")
+
+        self.env["USE_HUB_KERNELS"] = "1"
+        self.assertEqual(self.invoke("./My Model").returncode, 0)
+        self.assertEqual(self.read_invocation()["env"]["USE_HUB_KERNELS"], "1")
+
+    def test_quokka_trust_is_scoped_to_canonical_project_directory(self) -> None:
+        trusted = self.project / "models" / "Matilda-Quokka-1-40B"
+        trusted.mkdir(parents=True)
+        alias = self.caller / "quokka alias"
+        alias.symlink_to(trusted, target_is_directory=True)
+        decoy = self.caller / trusted.name
+        decoy.mkdir()
+        self.env["HERETIC_TRUSTED_MODEL_PATH"] = str(decoy)
+
+        for target in (str(trusted), "./quokka alias"):
+            with self.subTest(target=target):
+                result = self.invoke(target)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(
+                    f"HERETIC_TRUSTED_MODEL_PATH={trusted}",
+                    json.loads(self.adapter_log.read_text()),
+                )
+                self.assertEqual(
+                    self.read_invocation()["env"]["HERETIC_TRUSTED_MODEL_PATH"],
+                    str(trusted),
+                )
+
+        for target in (str(decoy), "./My Model", "Maincode/Matilda-Quokka-1-40B"):
+            with self.subTest(target=target):
+                result = self.invoke(target)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotIn(
+                    "HERETIC_TRUSTED_MODEL_PATH", self.read_invocation()["env"]
+                )
+
+        trusted.rmdir()
+        trusted.symlink_to(decoy, target_is_directory=True)
+        result = self.invoke(str(trusted))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("HERETIC_TRUSTED_MODEL_PATH", self.read_invocation()["env"])
+
+    def test_help_runs_locally_with_no_adapter(self) -> None:
+        self.adapter.unlink()
+        result = self.invoke("--help")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("--dry-run", result.stdout)
+        self.assertFalse(self.adapter_log.exists())
+        self.assertEqual(self.read_invocation()["argv"], ["--help"])
+
+    def test_dry_run_does_not_execute_adapter_or_heretic(self) -> None:
+        result = self.invoke("--dry-run", "./My Model", "--batch-size", "1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        cwd, command = result.stdout.splitlines()
+        self.assertEqual(shlex.split(cwd), ["cd", str(self.project)])
+        arguments = shlex.split(command)
+        self.assertEqual(arguments[0], str(self.adapter))
+        self.assertIn("HERETIC_REQUIRE_V100=1", arguments)
+        self.assertEqual(
+            arguments[-5:],
+            [str(self.heretic), "--model", str(self.model), "--batch-size", "1"],
+        )
+        self.assert_no_execution()
+
+    def test_adapter_can_be_discovered_on_caller_relative_path(self) -> None:
+        self.env["PATH"] = "../bin"
+        result = self.invoke("--target", "./My Model")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.read_invocation()["argv"], ["--model", str(self.model)])
+        self.assertTrue(self.adapter_log.exists())
+
+    def test_missing_adapter_has_no_fallback(self) -> None:
+        self.adapter.unlink()
+        result = self.invoke("org/model")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("run-on-v100", result.stderr)
+        self.assertIn("PATH", result.stderr)
+        self.assert_no_execution()
+
+    def test_invalid_targets_are_rejected(self) -> None:
+        for args in (
+            (),
+            ("--batch-size", "1"),
+            ("--target",),
+            ("--target=",),
+            ("./missing",),
+            ("org/model", "--target", "other/model"),
+            ("--target", "org/model", "--model=other/model"),
+            ("org/model", "other/model"),
+        ):
+            with self.subTest(args=args):
+                result = self.invoke(*args)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("model", result.stderr.lower())
+                self.assert_no_execution()
+
+    def test_propagates_adapter_failure_without_fallback(self) -> None:
+        self.env["FAKE_ADAPTER_EXIT"] = "29"
+        result = self.invoke("org/model")
+        self.assertEqual(result.returncode, 29)
+        self.assertTrue(self.adapter_log.exists())
+        self.assertFalse(self.heretic_log.exists())
+
+    def test_propagates_heretic_exit_status(self) -> None:
+        self.env["FAKE_HERETIC_EXIT"] = "37"
+        result = self.invoke("org/model")
+        self.assertEqual(result.returncode, 37)
+        self.assertTrue(self.adapter_log.exists())
+        self.assertTrue(self.heretic_log.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

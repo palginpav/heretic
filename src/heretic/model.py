@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2025-2026  Philipp Emanuel Weidmann <pew@worldwidemann.com> + contributors
 
+import os
 from collections.abc import Callable
 from contextlib import suppress
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, TypeAlias, cast
 
 import torch
@@ -31,6 +33,7 @@ from transformers.generation import (
 from .config import QuantizationMethod, Settings
 from .system import empty_cache
 from .utils import Prompt, batchify, format_exception, print
+from .v100 import check_v100_placement, require_v100, v100_dtypes, v100_required
 
 
 def get_model_class(
@@ -142,8 +145,18 @@ class Model:
     supports_system_role: bool
 
     def __init__(self, settings: Settings):
+        require_v100(settings.device_map)
+        dtypes = v100_dtypes(settings.dtypes)
+
         self.settings = settings
         self.needs_reload = False
+
+        self.trusted_models = set()
+        if settings.model == os.environ.get("HERETIC_TRUSTED_MODEL_PATH"):
+            model_path = Path(settings.model)
+            if model_path.is_absolute() and model_path.is_dir():
+                self.trusted_models.add(settings.model)
+        trust_remote_code = True if settings.model in self.trusted_models else None
 
         self.revision_kwargs = {}
         if settings.model_commit is not None:
@@ -158,6 +171,7 @@ class Model:
             PreTrainedTokenizerBase,
             AutoTokenizer.from_pretrained(
                 settings.model,
+                trust_remote_code=trust_remote_code,
                 **self.revision_kwargs,
             ),
         )
@@ -167,6 +181,7 @@ class Model:
         if get_model_class(settings.model) == AutoModelForImageTextToText:
             self.processor = AutoProcessor.from_pretrained(
                 settings.model,
+                trust_remote_code=trust_remote_code,
                 **self.revision_kwargs,
             )
 
@@ -191,9 +206,7 @@ class Model:
             else None
         )
 
-        self.trusted_models = set()
-
-        for dtype in settings.dtypes:
+        for dtype in dtypes:
             print(f"* Trying dtype [bold]{dtype}[/]...")
 
             try:
@@ -217,11 +230,11 @@ class Model:
                     **extra_kwargs,
                 )
 
+                check_v100_placement(self.model)
                 self.dtype = self.model.dtype
 
-                # If we reach this point and the model requires trust_remote_code,
-                # the user must have agreed when prompted to execute remote code,
-                # because from_pretrained raises an exception otherwise.
+                # If this model requires trust_remote_code, its code was either
+                # preapproved or accepted at the prompt. Remember this for reloads.
                 self.trusted_models.add(settings.model)
 
                 # A test run can reveal dtype-related problems such as the infamous
@@ -314,6 +327,12 @@ class Model:
         # self.peft_config is a LoraConfig object rather than a dictionary,
         # so the result is a PeftModel rather than a PeftMixedModel.
         self.model = cast(PeftModel, get_peft_model(self.model, self.peft_config))
+        try:
+            check_v100_placement(self.model)
+        except RuntimeError:
+            self.model = None
+            self.needs_reload = True
+            raise
 
         # PEFT initializes A randomly from the global RNG. B is zero, so this doesn't
         # change the model, but zeroing A too keeps saved adapters reproducible.
@@ -337,7 +356,7 @@ class Model:
         if self.settings.quantization == QuantizationMethod.BNB_4BIT:
             # BitsAndBytesConfig expects a torch.dtype, not a string.
             if dtype == "auto":
-                compute_dtype = torch.bfloat16
+                compute_dtype = torch.float16 if v100_required() else torch.bfloat16
             else:
                 compute_dtype = getattr(torch, dtype)
 
@@ -423,6 +442,8 @@ class Model:
             self._zero_lora_weights()
             return True
 
+        require_v100(self.settings.device_map)
+
         # Purge existing model object from memory to make space.
         self.model = None
         empty_cache()
@@ -436,7 +457,7 @@ class Model:
         if quantization_config is not None:
             extra_kwargs["quantization_config"] = quantization_config
 
-        self.model = get_model_class(self.settings.model).from_pretrained(
+        reloaded_model = get_model_class(self.settings.model).from_pretrained(
             self.settings.model,
             dtype=self.dtype,
             device_map=self.settings.device_map,
@@ -448,6 +469,8 @@ class Model:
             **extra_kwargs,
         )
 
+        check_v100_placement(reloaded_model)
+        self.model = reloaded_model
         check_model_resident(self.model)
 
         self.needs_reload = False

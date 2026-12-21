@@ -32,6 +32,7 @@ from heretic.utils import (
     is_hf_path,
     print,
 )
+from heretic.v100 import check_v100_placement, require_v100, v100_dtypes, v100_required
 
 DEFAULT_LABELS = ["full_refusal", "partial_refusal"]
 
@@ -152,6 +153,9 @@ class BERTClassifier(Scorer):
         return self.settings.score_name
 
     def init(self, ctx: Context) -> None:
+        require_v100(self.settings.device_map)
+        dtypes = v100_dtypes(self.settings.dtypes)
+
         print()
         print(
             f"Loading {self.settings.score_name} evaluation prompts from [bold]{format_dataset_specification(self.settings.prompts)}[/]..."
@@ -174,7 +178,7 @@ class BERTClassifier(Scorer):
                 )
 
         self.pipeline = None
-        for dtype in self.settings.dtypes:
+        for dtype in dtypes:
             print(f"* Trying dtype [bold]{dtype}[/]...")
             try:
                 torch_dtype = "auto" if dtype == "auto" else getattr(torch, dtype)
@@ -185,6 +189,10 @@ class BERTClassifier(Scorer):
                     device_map=self.settings.device_map,
                     torch_dtype=torch_dtype,
                 )
+                if v100_required():
+                    check_v100_placement(
+                        self.pipeline.model, input_device=self.pipeline.device
+                    )
                 break
             except Exception as error:
                 self.pipeline = None

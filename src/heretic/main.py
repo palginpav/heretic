@@ -111,6 +111,7 @@ from .utils import (
     print_memory_usage,
     upload_reproduce_folder,
 )
+from .v100 import require_v100
 
 
 def obtain_export_strategy(
@@ -247,6 +248,8 @@ def run():
     if settings.collect_reproducibles is not None:
         collect_reproducibles(settings.collect_reproducibles)
         return
+
+    require_v100()
 
     reproduction_mode = settings.reproduce is not None
 
