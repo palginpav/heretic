@@ -1,4 +1,6 @@
-# THIS REPOSITORY HAS BEEN ARCHIVED. See https://github.com/p-e-w/heretic/issues/601 for more information.
+> This is the [palginpav/heretic](https://github.com/palginpav/heretic) fork.
+> The [archive notice](https://github.com/p-e-w/heretic/issues/601) applies to
+> the upstream [p-e-w/heretic](https://github.com/p-e-w/heretic) repository.
 
 <div align="center">
 
@@ -19,6 +21,39 @@ All in an afternoon, on your gaming PC.
 </div>
 
 -----
+
+## Fork quick start
+
+This fork adds a V100 launcher, optional Volta decode kernels for Matilda
+Quokka 1 40B, terminal progress reporting and three model editing presets.
+For local development, install from this checkout with `uv` and Python 3.12.
+
+```sh
+git clone https://github.com/palginpav/heretic
+cd heretic
+mkdir -p .cache/tmp
+export XDG_CACHE_HOME="$PWD/.cache" TMPDIR="$PWD/.cache/tmp"
+UV_CACHE_DIR=.cache/uv uv sync --frozen --no-dev --python 3.12
+.venv/bin/heretic --help
+```
+
+The lock file defaults to CPU PyTorch wheels for [development and tests](tests/README.md#2-unit-tests).
+For GPU runs, follow the [V100 and Quokka setup guide](docs/v100.md)
+to install CUDA wheels and configure the external `run-on-v100` adapter.
+The launcher automatically trusts custom model code in the designated local
+Quokka directory. [Review the trust boundary](docs/v100.md#local-matilda-quokka-1-40b)
+before placing model files there.
+
+| Launcher option | Behavior |
+| --- | --- |
+| [`--fast`](docs/v100.md#optional-decode-kernels) | Enable Volta decoding for local Quokka with the usual modifier. |
+| [`--ara-fast`](docs/ara-acceleration.md) | Fit independent projections in parallel and keep full trial evaluations. |
+| [`--ara-turbo`](docs/ara-acceleration.md#ara-turbo-selection) | Screen candidates in two rounds and fully evaluate the finalists. |
+| [`--spar`](docs/sparbliteration.md) | Compare up to six sparse edits with Heretic's scorers. |
+
+Both accelerated ARA presets enable `--fast` automatically on local Quokka.
+The [decode benchmarks](docs/v100.md#offline-decode-benchmarks) measure
+generation separately from model editing.
 
 &nbsp;
 
@@ -76,6 +111,10 @@ produced with competing abliteration tools.[^2][^3]
 
 ## Usage
 
+The following are the original PyPI installation and command-line instructions.
+Use the [fork quick start](#fork-quick-start) to install and run the changes in
+this repository.
+
 Prepare a Python 3.10+ environment with PyTorch 2.6+ installed as appropriate
 for your hardware. Then run:
 
@@ -98,9 +137,10 @@ for available configuration options. Heretic loads the configuration from
 > See the [migration guide](/docs/migration_v1_to_v2.md) for what you need to change
 > in order to make your old configurations work.
 
-At the start of a program run, Heretic benchmarks the system to determine
-the optimal batch size to make the most of the available hardware.
-On an RTX 3090, with the default configuration, processing
+When batch size is set to `0` (the ordinary default), Heretic benchmarks the
+system to choose a batch size. A positive batch size skips automatic tuning.
+The local Quokka launcher defaults to a fixed batch size in its fast modes.
+Upstream reported that on an RTX 3090, with the default configuration, processing
 [Qwen3-4B-Instruct-2507](https://huggingface.co/Qwen/Qwen3-4B-Instruct-2507)
 takes about 30-40 minutes.
 
@@ -146,22 +186,28 @@ Heretic also has modifier plugins, which are described in
 
 ## How Heretic works
 
-Heretic combines a pluggable modifier (interface in
-[`modifier.py`](/src/heretic/modifier.py)) with a TPE-based hyperparameter optimizer
-powered by [Optuna](https://optuna.org/). The optimizer finds a set of parameters that,
-when passed to the modifier, minimize or maximize a set of configurable scores on the resulting model ([see above](#controlling-what-heretic-does-using-scorer-plugins)).
-
-Heretic ships with two modifiers:
+Heretic evaluates edits proposed by a [modifier](/src/heretic/modifier.py)
+using [configurable scores](#controlling-what-heretic-does-using-scorer-plugins).
+The default ARA search and ARA Fast use the TPE sampler from
+[Optuna](https://optuna.org/). ARA Turbo screens a seeded sample of proposals.
+Sparbliteration uses a fixed set of recipes.
 
 * **Arbitrary-Rank Ablation (ARA)**[^4]: This is the default modifier, and was
   specifically developed for use in Heretic. You can find an overview of how ARA
   works in [the original pull request](https://github.com/p-e-w/heretic/pull/211),
   and see the precise implementation in [`ara.py`](/src/heretic/modifiers/ara.py).
+  Opt-in [ARA-fast and ARA-turbo profiles](/docs/ara-acceleration.md) accelerate
+  module fitting and add experimental staged search for the local V100 launcher.
 
 * **Directional ablation aka "abliteration"**[^5]: The classic method for refusal
   suppression. Heretic's implementation uses a flexible ablation weight kernel over
   the layers, and supports both projected abliteration[^6] and norm preservation (MPOA)[^7].
   The complete code is in [`abliteration.py`](/src/heretic/modifiers/abliteration.py).
+
+* **Sparbliteration**: An opt-in port of Microsoft Research's sparse column edit
+  with six fixed candidate recipes and Heretic's native scoring and export.
+  See the [Sparbliteration guide](/docs/sparbliteration.md) for configuration,
+  supported architectures, and the local Quokka launcher.
 
 [^4]: *Weidmann 2026.* A preprint explaining the technique will be available soon.
 [^5]: *[Arditi et al. 2024](https://arxiv.org/abs/2406.11717)*
@@ -228,6 +274,8 @@ exists on Hugging Face.
 
 ## Heretic is made by humans!
 
+*The following note is from the upstream author.*
+
 Unlike lots of AI-related software today (and indeed lots of software in general),
 Heretic is **not** "vibe-coded".
 
@@ -254,6 +302,8 @@ improvements, or directly file an issue or open a PR.
 
 
 ## Prior art
+
+*The following list and statement are from the upstream author.*
 
 I'm aware of the following implementations of abliteration techniques
 that were publicly available when Heretic was first released (November 2025):

@@ -119,6 +119,34 @@ This time the tests *should* **PASS** because we added the new hashes which are 
 
 The unit tests are written with Python's built-in `unittest` framework.
 
+Run the unit suite from the checkout root with the installed `.venv` and
+with CUDA and Hub access disabled. Keep test caches and temporary files under
+the checkout.
+
+```bash
+export CUDA_VISIBLE_DEVICES="" USE_HUB_KERNELS=0 HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1
+export XDG_CACHE_HOME="$PWD/.cache" HF_HOME="$PWD/.cache/huggingface"
+export HF_MODULES_CACHE="$HF_HOME/modules" HF_HUB_CACHE="$HF_HOME/hub"
+export HF_DATASETS_CACHE="$HF_HOME/datasets" TORCH_HOME="$PWD/.cache/torch"
+export CUDA_CACHE_PATH="$PWD/.cache/cuda" TRITON_HOME="$PWD/.cache/triton"
+export TMPDIR="$PWD/.cache/tmp" PYTHONDONTWRITEBYTECODE=1
+mkdir -p "$TMPDIR"
+.venv/bin/python -B -m unittest discover -s tests
+```
+
+For focused tests of the optional Quokka decode kernels and benchmark logic,
+run the following command with the same environment. These tests use CPU
+tensors and mocks and do not require a model, CUDA compiler or V100 adapter.
+See the [V100 guide](../docs/v100.md#offline-decode-benchmarks) for actual GPU
+decode benchmarks.
+
+```bash
+.venv/bin/python -B -m unittest discover -s tests -p 'test_quokka*.py'
+```
+
+The original unit discovery command from the `tests` directory is also
+available.
+
 ```bash
 cd tests
 python -m unittest
