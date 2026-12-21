@@ -23,7 +23,8 @@ class LauncherTests(unittest.TestCase):
         self.project.mkdir()
         self.launcher = self.project / "run.sh"
         shutil.copy2(ROOT / "run.sh", self.launcher)
-        shutil.copy2(ROOT / "config.spar.toml", self.project / "config.spar.toml")
+        for preset in ("spar", "ara-fast", "ara-turbo"):
+            shutil.copy2(ROOT / f"config.{preset}.toml", self.project)
         self.caller = self.work / "caller"
         self.caller.mkdir()
         self.model = self.caller / "My Model"
@@ -63,7 +64,7 @@ Path({str(self.adapter_log)!r}).write_text(json.dumps(sys.argv[1:]))
 if os.environ.get("FAKE_ADAPTER_EXIT"):
     sys.exit(int(os.environ["FAKE_ADAPTER_EXIT"]))
 # Simulate sudo filtering environment variables before executing the command.
-for name in ("HERETIC_REQUIRE_V100", "TMPDIR", "HF_HOME", "CUDA_HOME", "PATH", "HERETIC_SPAR_MODE"):
+for name in ("HERETIC_REQUIRE_V100", "TMPDIR", "HF_HOME", "CUDA_HOME", "PATH", "HERETIC_SPAR_MODE", "HERETIC_ARA_MODE"):
     os.environ.pop(name, None)
 os.execv(sys.argv[1], sys.argv[1:])
 """,
@@ -297,6 +298,67 @@ sys.exit(int(os.environ.get("FAKE_HERETIC_EXIT", "0")))
         environment = self.read_invocation()["env"]
         self.assertEqual(environment["HERETIC_CONFIG_FILE"], "custom config.toml")
         self.assertNotIn("HERETIC_SPAR_MODE", environment)
+
+    def test_accelerated_ara_modes_are_exclusive(self) -> None:
+        for mode in ("--ara-fast", "--ara-turbo"):
+            for other in ("--spar", "--benchmark", "--benchmark-long"):
+                result = self.invoke(mode, other, "./My Model")
+                self.assertNotEqual(result.returncode, 0)
+                self.assert_no_execution()
+        self.assertNotEqual(
+            self.invoke("--ara-fast", "--ara-turbo", "./My Model").returncode, 0
+        )
+        self.assert_no_execution()
+
+    def test_accelerated_ara_scopes_quokka_and_preserves_overrides(self) -> None:
+        trusted = self.project / "models" / "Matilda-Quokka-1-40B"
+        trusted.mkdir(parents=True)
+        for mode in ("fast", "turbo"):
+            option = f"--ara-{mode}"
+            result = self.invoke(option, "--target", str(trusted))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            run = self.read_invocation()
+            self.assertEqual(run["env"]["HERETIC_ARA_MODE"], mode)
+            self.assertEqual(run["env"]["HERETIC_REQUIRE_V100"], "1")
+            self.assertEqual(run["env"]["HERETIC_QUOKKA_MODE"], "fast")
+            self.assertEqual(run["env"]["HERETIC_TRUSTED_MODEL_PATH"], str(trusted))
+            self.assertEqual(
+                run["env"]["HERETIC_CONFIG_FILE"],
+                str(self.project / f"config.ara-{mode}.toml"),
+            )
+            self.assertEqual(
+                run["argv"][2:],
+                ["--batch-size", "32", "--response-prefix", "</think>\n\n"],
+            )
+            options = [
+                "--batch-size=0",
+                "--response-prefix",
+                "custom",
+                "--n-trials",
+                "5",
+            ]
+            result = self.invoke("--fast", option, str(trusted), *options)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(self.read_invocation()["argv"][2:], options)
+            result = self.invoke(option, "./My Model")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            run = self.read_invocation()
+            self.assertNotIn("HERETIC_QUOKKA_MODE", run["env"])
+            self.assertNotIn("HERETIC_TRUSTED_MODEL_PATH", run["env"])
+            self.assertEqual(run["argv"], ["--model", str(self.model)])
+
+    def test_accelerated_ara_marker_is_invocation_local(self) -> None:
+        self.env["HERETIC_ARA_MODE"] = "turbo"
+        result = self.invoke("--dry-run", "--ara-fast", "./My Model")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("HERETIC_ARA_MODE=fast", result.stdout)
+        self.assertNotIn("HERETIC_ARA_MODE=turbo", result.stdout)
+        self.assert_no_execution()
+        result = self.invoke("./My Model")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        environment = self.read_invocation()["env"]
+        self.assertNotIn("HERETIC_ARA_MODE", environment)
+        self.assertEqual(environment["HERETIC_CONFIG_FILE"], "custom config.toml")
 
     def test_spar_and_fast_compose_and_benchmarks_fail(self) -> None:
         trusted = self.project / "models" / "Matilda-Quokka-1-40B"

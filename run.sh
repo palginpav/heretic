@@ -11,12 +11,16 @@ heretic="$root/.venv/bin/heretic"
 usage() {
     cat <<'HELP'
 Usage:
-  ./run.sh [--dry-run] [--spar] [--fast|--benchmark|--benchmark-long] MODEL [HERETIC_OPTIONS...]
-  ./run.sh [--dry-run] [--spar] [--fast|--benchmark|--benchmark-long] --target MODEL [HERETIC_OPTIONS...]
+  ./run.sh [--dry-run] [--ara-fast|--ara-turbo|--spar] [--fast|--benchmark|--benchmark-long] MODEL [HERETIC_OPTIONS...]
+  ./run.sh [--dry-run] [--ara-fast|--ara-turbo|--spar] [--fast|--benchmark|--benchmark-long] --target MODEL [HERETIC_OPTIONS...]
   ./run.sh --help
 
 MODEL is a local model directory or a Hugging Face model ID.
 All model invocations use run-on-v100. --dry-run prints the command only.
+--ara-fast uses parallel, cached ARA with the full evaluation budget.
+--ara-turbo screens candidates in two rounds before full evaluation of finalists.
+These modes have separate checkpoints and activate --fast on local Quokka
+with batch size 32. Use --batch-size 0 to tune for a 100-prompt evaluation.
 --spar uses Sparbliteration with up to six fixed candidates and separate checkpoints.
 It can be combined with --fast, but not with either benchmark.
 --fast enables local Quokka Volta decode kernels, defaults to batch size 8
@@ -42,11 +46,15 @@ args=()
 show_help=0
 dry_run=0
 spar=0
+ara=
 profile=
 while (( $# )); do
     case $1 in
         --dry-run) dry_run=1; shift; continue ;;
         --spar) spar=1; shift; continue ;;
+        --ara-fast|--ara-turbo)
+            [[ -z $ara || $ara == "${1#--ara-}" ]] || fail "--ara-fast and --ara-turbo are mutually exclusive"
+            ara=${1#--ara-}; shift; continue ;;
         --fast|--benchmark|--benchmark-long)
             [[ -z $profile || $profile == "${1#--}" ]] || fail "--fast, --benchmark and --benchmark-long are mutually exclusive"
             profile=${1#--}; shift; continue ;;
@@ -77,6 +85,7 @@ cache="$root/.cache"
 unset HERETIC_TRUSTED_MODEL_PATH
 unset HERETIC_QUOKKA_MODE
 unset HERETIC_SPAR_MODE
+unset HERETIC_ARA_MODE
 # Explicit assignments inside the adapter survive sudo's environment filtering.
 project_env=(
     "PATH=$root/.venv/bin:/usr/bin:$PATH"
@@ -104,6 +113,12 @@ if (( show_help )); then
 fi
 
 [[ -n $model ]] || fail "Missing model target. See ./run.sh --help."
+if [[ -n $ara ]]; then
+    (( ! spar )) || fail "--ara-$ara cannot be combined with --spar"
+    [[ $profile != benchmark && $profile != benchmark-long ]] || fail "--ara-$ara cannot be combined with a benchmark"
+    [[ -f $root/config.ara-$ara.toml ]] || fail "Missing $root/config.ara-$ara.toml"
+    project_env+=("HERETIC_CONFIG_FILE=$root/config.ara-$ara.toml" "HERETIC_ARA_MODE=$ara")
+fi
 if (( spar )); then
     [[ $profile != benchmark && $profile != benchmark-long ]] || fail "--spar cannot be combined with --benchmark or --benchmark-long"
     [[ -f $root/config.spar.toml ]] || fail "Missing $root/config.spar.toml"
@@ -118,6 +133,9 @@ fi
 
 if [[ $model == "$root/models/Matilda-Quokka-1-40B" && -d $model ]]; then
     project_env+=("HERETIC_TRUSTED_MODEL_PATH=$model")
+    if [[ -n $ara ]]; then
+        profile=fast
+    fi
 elif [[ -n $profile ]]; then
     fail "--$profile requires the canonical local model $root/models/Matilda-Quokka-1-40B"
 fi
@@ -143,7 +161,11 @@ if [[ -n $profile ]]; then
         esac
     done
     if [[ $profile == fast && $has_batch_size == 0 ]]; then
-        args+=(--batch-size 8)
+        if [[ -n $ara ]]; then
+            args+=(--batch-size 32)
+        else
+            args+=(--batch-size 8)
+        fi
     fi
     if (( ! has_response_prefix )); then
         args+=(--response-prefix $'</think>\n\n')

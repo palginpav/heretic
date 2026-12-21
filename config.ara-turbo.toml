@@ -1,0 +1,16 @@
+# See docs/ara-acceleration.md for selection, profiling and checkpoint behavior.
+modifiers = [{ plugin = "heretic.modifiers.ara_accel.TurboARA" }]
+study_checkpoint_dir = "checkpoints/ara-turbo"
+n_trials = 100
+seed = 0
+
+[modifier.TurboARA]
+workers = 0
+cache_mib = 4096
+rebalance = true
+profile = true
+preserve_row_magnitudes = true
+dense_row_norms = false
+lora_rank = 50
+n_optimization_steps = 5
+max_iter = 20

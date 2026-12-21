@@ -48,7 +48,7 @@ from collections.abc import Iterator
 from importlib.metadata import version
 from os.path import commonprefix
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import huggingface_hub
 import IPython
@@ -109,7 +109,39 @@ from .utils import (
 )
 from .v100 import require_v100
 
+if TYPE_CHECKING:
+    from .modifiers.ara import Parameters as ARAParameters
+
 _SPAR_PLUGIN = "heretic.modifiers.sparbliteration.Sparbliteration"
+_ARA_PROFILES = {
+    "heretic.modifiers.ara_accel.FastARA": "fast",
+    "heretic.modifiers.ara_accel.TurboARA": "turbo",
+}
+
+
+def _ara_mode(settings: Settings) -> str | None:
+    if len(settings.modifiers) == 1:
+        return _ARA_PROFILES.get(settings.modifiers[0].plugin)
+    return None
+
+
+def _batch_probes(limit: int, accelerated: bool) -> list[int]:
+    sizes = {1 << n for n in range(limit.bit_length())}
+    if accelerated:
+        # Include sizes that avoid an extra tiny fourth decode batch, and
+        # measure the tails needed to estimate the full 100-prompt workload.
+        sizes.update((34, 40, 50, 100))
+        sizes = {size for size in sizes if size <= min(limit, 100)}
+        sizes.update({100 % size for size in sizes} - {0})
+    return sorted(sizes)
+
+
+def _best_ara_batch(seconds: dict[int, float]) -> int:
+    def cost(size: int) -> float:
+        full, tail = divmod(100, size)
+        return full * seconds[size] + (seconds.get(tail, math.inf) if tail else 0)
+
+    return min(seconds, key=cost)
 
 
 def _uses_sparbliteration(settings: Settings) -> bool:
@@ -124,21 +156,24 @@ def _study_checkpoint_file(settings: Settings) -> str:
     # even when using a custom configuration in the ordinary directory.
     if _uses_sparbliteration(settings):
         model_key += "--sparbliteration"
+    elif mode := _ara_mode(settings):
+        model_key += f"--ara-{mode}"
     return os.path.join(settings.study_checkpoint_dir, model_key + ".jsonl")
 
 
 def _validate_checkpoint_identity(saved: str | None, requested: Settings) -> None:
     if saved is None:
-        if _uses_sparbliteration(requested):
+        if _uses_sparbliteration(requested) or _ara_mode(requested):
             raise ValueError(
                 "Checkpoint has no recorded settings. Use a separate study_checkpoint_dir."
             )
         return
     stored = json.loads(saved)
-    stored_spar = any(
-        config.get("plugin") == _SPAR_PLUGIN for config in stored.get("modifiers", [])
+    isolated = any(
+        config.get("plugin") in {_SPAR_PLUGIN, *_ARA_PROFILES}
+        for config in stored.get("modifiers", [])
     )
-    if stored_spar or _uses_sparbliteration(requested):
+    if isolated or _uses_sparbliteration(requested) or _ara_mode(requested):
         restored = Settings.model_validate_init_only(stored, requested)
         if (
             restored.modifiers != requested.modifiers
@@ -293,6 +328,11 @@ def run():
             "Quokka profiles cannot be combined with reproducibility modes."
         )
     benchmark_mode = profile in ("benchmark", "benchmark-long")
+    requested_ara = os.environ.get("HERETIC_ARA_MODE")
+    if requested_ara and (requested_ara != _ara_mode(settings) or benchmark_mode):
+        raise RuntimeError(
+            "The requested ARA mode requires its matching modifier without a benchmark."
+        )
     if benchmark_mode and settings.evaluate_model is not None:
         raise RuntimeError("Quokka benchmark does not accept an evaluation model.")
     if os.environ.get("HERETIC_SPAR_MODE") == "1" and (
@@ -332,6 +372,8 @@ def run():
         settings = Settings.model_validate_init_only(
             reproduction_information["settings"], settings
         )
+        if requested_ara and requested_ara != _ara_mode(settings):
+            raise RuntimeError("Reproduction uses a different ARA modifier.")
         if os.environ.get("HERETIC_SPAR_MODE") == "1" and not _uses_sparbliteration(
             settings
         ):
@@ -412,10 +454,15 @@ def run():
 
         if existing_study.user_attrs.get("finished", False):
             if settings.checkpoint_action is None:
+                actions = (
+                    "allowing you to export models."
+                    if _ara_mode(settings) == "turbo"
+                    else "allowing you to export models or to run additional trials."
+                )
                 print()
                 print(
                     "[green]You have already processed this model.[/] "
-                    "You can show the results from the previous run, allowing you to export models or to run additional trials. "
+                    f"You can show the results from the previous run, {actions} "
                     "Alternatively, you can ignore the previous run and start from scratch. "
                     "This will delete the checkpoint file and all results from the previous run."
                 )
@@ -476,7 +523,9 @@ def run():
             settings = Settings.model_validate_init_only(
                 json.loads(existing_study.user_attrs["settings"]), settings
             )
-            if _uses_sparbliteration(settings) and settings.seed is not None:
+            if (
+                _uses_sparbliteration(settings) or _ara_mode(settings)
+            ) and settings.seed is not None:
                 transformers.set_seed(settings.seed)
             if profile == "fast":
                 print("* Continuing with settings from the saved checkpoint.")
@@ -486,6 +535,15 @@ def run():
             storage = JournalStorage(backend)
             existing_study = None
 
+    ara_mode = _ara_mode(settings)
+    if ara_mode is not None:
+        print(
+            f"ARA {ara_mode} mode. Checkpoint: [bold]{escape(study_checkpoint_file)}[/]"
+        )
+        if ara_mode == "turbo":
+            print(
+                "* Experimental screening. Only full evaluations are eligible for export."
+            )
     if profile == "fast":
         print("Quokka fast mode: local Volta decode kernels where supported.")
         print(f"* Batch size: [bold]{settings.batch_size}[/] (0 = automatic)")
@@ -517,11 +575,11 @@ def run():
         print()
         print("Determining optimal batch size...")
 
-        batch_size = 1
+        batch_seconds: dict[int, float] = {}
         best_batch_size = -1
         best_performance = -1
 
-        while batch_size <= settings.max_batch_size:
+        for batch_size in _batch_probes(settings.max_batch_size, ara_mode is not None):
             print(f"* Trying batch size [bold]{batch_size}[/]...")
 
             prompts = batch_size_test_prompts * math.ceil(
@@ -556,6 +614,7 @@ def run():
                 len(model.tokenizer.encode(response)) for response in responses
             ]
             performance = sum(response_lengths) / (end_time - start_time)
+            batch_seconds[batch_size] = end_time - start_time
 
             print(f"[green]Ok[/] ([bold]{performance:.0f}[/] tokens/s)")
 
@@ -563,8 +622,11 @@ def run():
                 best_batch_size = batch_size
                 best_performance = performance
 
-            batch_size *= 2
-
+        if ara_mode:
+            best_batch_size = _best_ara_batch(batch_seconds)
+            print(
+                "* Choosing batch size by estimated time for 100 prompts including the tail."
+            )
         settings.batch_size = best_batch_size
         print(f"* Chosen batch size: [bold]{settings.batch_size}[/]")
 
@@ -781,23 +843,33 @@ def run():
     start_index = 0
     start_time = time.perf_counter()
     fixed_slots: Iterator[int] = iter(())
+    finalists: list[ARAParameters] | None = None
+
+    def trial_budget() -> int:
+        # Turbo keeps its original screening pool size in the saved settings.
+        return len(finalists) if finalists is not None else settings.n_trials
 
     def objective(trial: Trial) -> tuple[float, ...]:
         nonlocal trial_index
         trial_index += 1
-        if max_trials is None:
-            trial.set_user_attr("index", trial_index)
-        else:
+        if max_trials is not None or ara_mode == "fast":
             trial.set_user_attr("index", trial.number + 1)
+        else:
+            trial.set_user_attr("index", trial_index)
+        if max_trials is not None:
             trial.set_user_attr("fixed_schedule_index", next(fixed_slots))
 
         ctx = Context(settings=settings, model=model)
-        parameters = modifier.suggest_parameters(ctx, trial)
+        parameters = (
+            modifier.suggest_parameters(ctx, trial)
+            if finalists is None
+            else finalists[trial.user_attrs["fixed_schedule_index"]]
+        )
         trial.set_user_attr("parameters", parameters.to_dict())
 
         print()
         print(
-            f"[magenta]Running trial [bold]{trial_index}[/] of [bold]{settings.n_trials}[/]...[/]"
+            f"[magenta]Running trial [bold]{trial_index}[/] of [bold]{trial_budget()}[/]...[/]"
         )
         print("* Parameters:")
         for name, value in modifier.render_trial_parameters(trial).items():
@@ -805,14 +877,36 @@ def run():
         print("* Resetting model...")
         modifier.reset_model(ctx)
         print(f"* Modifying model using {modifier_name}...")
-        modifier.modify_model(ctx, parameters)
-        print("* Evaluating...")
-        scores = evaluator.get_scores()
-        objective_values = evaluator.get_objective_values(scores)
+        edit_started = time.perf_counter()
+        try:
+            modifier.modify_model(ctx, parameters)
+            edit_seconds = time.perf_counter() - edit_started
+            print("* Evaluating...")
+            evaluation_started = time.perf_counter()
+            scores = evaluator.get_scores()
+            objective_values = evaluator.get_objective_values(scores)
+        except FloatingPointError as error:
+            if ara_mode is None:
+                raise
+            print(
+                f"[yellow]Skipping numerically unstable ARA candidate: {escape(str(error))}[/]"
+            )
+            trial.set_user_attr("ara_invalid", str(error))
+            return (math.nan,) * len(directions)
+        if ara_mode and getattr(modifier.settings, "profile", True):
+            evaluation_seconds = time.perf_counter() - evaluation_started
+            trial.set_user_attr(
+                "ara_seconds", {"edit": edit_seconds, "evaluation": evaluation_seconds}
+            )
+            print(
+                f"* ARA edit {edit_seconds:.2f}s, full evaluation {evaluation_seconds:.2f}s"
+            )
         for name, score in scores:
             print(f"  * [bold]{name}:[/] [green]{score.rich_display}[/]")
 
-        if max_trials is not None and not all(map(math.isfinite, objective_values)):
+        if (max_trials is not None or ara_mode) and not all(
+            map(math.isfinite, objective_values)
+        ):
             # Optuna marks NaN objectives as failed but accepts infinities.
             # Keep either case off the Pareto front and out of adapter export.
             print("[yellow]Skipping candidate with a non-finite objective.[/]")
@@ -820,11 +914,11 @@ def run():
 
         elapsed_time = time.perf_counter() - start_time
         remaining_time = (elapsed_time / (trial_index - start_index)) * (
-            settings.n_trials - trial_index
+            trial_budget() - trial_index
         )
         print()
         print(f"[grey50]Elapsed time: [bold]{format_duration(elapsed_time)}[/][/]")
-        if trial_index < settings.n_trials:
+        if trial_index < trial_budget():
             print(
                 f"[grey50]Estimated remaining time: [bold]{format_duration(remaining_time)}[/][/]"
             )
@@ -850,13 +944,24 @@ def run():
 
     def optimize_pending_trials() -> None:
         nonlocal fixed_slots, trial_index, start_index, start_time
-        if max_trials is None:
+        if ara_mode == "fast":
+            # A user interrupt or a stale RUNNING attempt must not consume
+            # the full evaluation budget. Numeric failures do count.
+            count = len(
+                study.get_trials(
+                    deepcopy=False, states=(TrialState.COMPLETE, TrialState.FAIL)
+                )
+            )
+            start_index = trial_index = count
+            start_time = time.perf_counter()
+            n_pending = max(0, settings.n_trials - count)
+        elif max_trials is None:
             n_pending = max(0, settings.n_trials - len(study.trials))
         else:
-            pending = remaining_fixed_slots(study.trials, settings.n_trials)
+            pending = remaining_fixed_slots(study.trials, trial_budget())
             fixed_slots = iter(pending)
             n_pending = len(pending)
-            start_index = trial_index = settings.n_trials - n_pending
+            start_index = trial_index = trial_budget() - n_pending
             start_time = time.perf_counter()
 
         if n_pending:
@@ -866,21 +971,40 @@ def run():
                 # This also handles interrupts between objective evaluations.
                 pass
 
-        if max_trials is None:
+        if ara_mode == "fast":
+            finished = (
+                len(
+                    study.get_trials(
+                        deepcopy=False, states=(TrialState.COMPLETE, TrialState.FAIL)
+                    )
+                )
+                >= settings.n_trials
+            )
+        elif max_trials is None:
             finished = len(study.trials) >= settings.n_trials
         else:
-            finished = not remaining_fixed_slots(study.trials, settings.n_trials)
+            finished = not remaining_fixed_slots(study.trials, trial_budget())
         study.set_user_attr("finished", finished)
 
     if not reproduction_mode:
+        sampler_seed = settings.seed
+        if (
+            ara_mode == "fast"
+            and existing_study is not None
+            and sampler_seed is not None
+        ):
+            # A re-created seeded TPE sampler would repeat the first startup
+            # samples. Keep the edit seed unchanged and advance only the search.
+            attempts = storage.get_n_trials(storage.get_study_id_from_name("heretic"))
+            sampler_seed = (sampler_seed + attempts) % (2**32)
         sampler = TPESampler(
             n_startup_trials=settings.n_startup_trials,
             n_ei_candidates=128,
             multivariate=True,
-            seed=settings.seed,
+            seed=sampler_seed,
         )
         spar = _uses_sparbliteration(settings)
-        if spar and existing_study is not None:
+        if (spar or ara_mode) and existing_study is not None:
             # create_study can append to a journal even when load_if_exists is
             # set. A rejected resume must leave the saved study untouched.
             study = optuna.load_study(
@@ -901,7 +1025,59 @@ def run():
             ensure_fixed_schedule(study, candidates)
 
         write_plugin_settings_to_config()
-        study.set_user_attr("settings", settings.model_dump_json())
+        decode_identity = None
+        if ara_mode is not None:
+            from .quokka_kernels import decode_profile
+
+            decode_identity = decode_profile(model)
+            if existing_study is None:
+                study.set_user_attr("ara_decode_profile", decode_identity)
+            elif study.user_attrs.get("ara_decode_profile") != decode_identity:
+                raise ValueError(
+                    "ARA decode profile changed. Use a fresh study_checkpoint_dir."
+                )
+        if ara_mode == "fast":
+            from .ara_search import evaluation_digest
+            from .modifiers.ara_accel import FastARA
+
+            capture_digest = cast(FastARA, modifier).capture_prompt_digest
+            score_digest = evaluation_digest(evaluator)
+            if existing_study is None:
+                study.set_user_attr("ara_capture_digest", capture_digest)
+                study.set_user_attr("ara_evaluation_digest", score_digest)
+            elif study.user_attrs.get("ara_capture_digest") != capture_digest:
+                raise ValueError(
+                    "Fast ARA capture prompts changed. Use a fresh study_checkpoint_dir."
+                )
+            elif study.user_attrs.get("ara_evaluation_digest") != score_digest:
+                raise ValueError(
+                    "Fast ARA evaluation prompts or scorer settings changed. "
+                    "Use a fresh study_checkpoint_dir."
+                )
+        if ara_mode == "turbo":
+            from .ara_search import select_finalists
+            from .modifiers.ara_accel import TurboARA
+
+            if existing_study is None:
+                # Persist the original pool size and seed before any cheap edits.
+                study.set_user_attr("settings", settings.model_dump_json())
+            finalists = select_finalists(
+                study,
+                cast(TurboARA, modifier),
+                Context(settings=settings, model=model),
+                evaluator,
+                n_candidates=settings.n_trials,
+                decode_identity=decode_identity,
+            )
+            if not finalists:
+                raise RuntimeError(
+                    "Turbo screening produced no eligible ARA finalists."
+                )
+            max_trials = len(finalists)
+            ensure_fixed_schedule(study, [p.to_dict() for p in finalists])
+            print(f"* Running full ARA evaluation for [bold]{max_trials}[/] finalists.")
+        else:
+            study.set_user_attr("settings", settings.model_dump_json())
         study.set_user_attr("finished", False)
 
         start_index = trial_index = len(study.trials)
@@ -919,11 +1095,12 @@ def run():
                 t for t in study.trials if t.state == TrialState.COMPLETE
             ]
             if not completed_trials:
-                if max_trials is not None and any(
+                if (max_trials is not None or ara_mode) and any(
                     t.state == TrialState.FAIL for t in study.trials
                 ):
+                    kind = "fixed candidate" if max_trials is not None else "ARA trial"
                     raise RuntimeError(
-                        "No fixed candidate completed successfully. Check the scores "
+                        f"No {kind} completed successfully. Check the scores "
                         "and numerical precision before starting a new study."
                     )
                 # The user interrupted the first trial before it was evaluated.
@@ -975,7 +1152,7 @@ def run():
                 if max_trials is None
                 else len(remaining_fixed_slots(study.trials, max_trials))
             )
-            if fixed_remaining != 0:
+            if fixed_remaining != 0 and finalists is None:
                 choices.append(
                     Choice(
                         title="Run additional trials",
@@ -999,9 +1176,9 @@ def run():
             )
 
             print()
-            if max_trials is not None and remaining_fixed_slots(
-                study.trials, settings.n_trials
-            ):
+            if (max_trials is not None or ara_mode) and not study.user_attrs[
+                "finished"
+            ]:
                 print("[yellow]Optimization interrupted.[/]")
             else:
                 print("[bold green]Optimization finished![/]")
@@ -1073,7 +1250,9 @@ def run():
                     if n_additional_trials == 0:
                         continue
 
-                    if max_trials is None:
+                    if ara_mode == "fast":
+                        settings.n_trials += n_additional_trials
+                    elif max_trials is None:
                         settings.n_trials = len(study.trials) + n_additional_trials
                     else:
                         available = len(remaining_fixed_slots(study.trials, max_trials))
