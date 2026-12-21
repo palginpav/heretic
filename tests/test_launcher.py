@@ -23,6 +23,7 @@ class LauncherTests(unittest.TestCase):
         self.project.mkdir()
         self.launcher = self.project / "run.sh"
         shutil.copy2(ROOT / "run.sh", self.launcher)
+        shutil.copy2(ROOT / "config.spar.toml", self.project / "config.spar.toml")
         self.caller = self.work / "caller"
         self.caller.mkdir()
         self.model = self.caller / "My Model"
@@ -62,7 +63,7 @@ Path({str(self.adapter_log)!r}).write_text(json.dumps(sys.argv[1:]))
 if os.environ.get("FAKE_ADAPTER_EXIT"):
     sys.exit(int(os.environ["FAKE_ADAPTER_EXIT"]))
 # Simulate sudo filtering environment variables before executing the command.
-for name in ("HERETIC_REQUIRE_V100", "TMPDIR", "HF_HOME", "CUDA_HOME", "PATH"):
+for name in ("HERETIC_REQUIRE_V100", "TMPDIR", "HF_HOME", "CUDA_HOME", "PATH", "HERETIC_SPAR_MODE"):
     os.environ.pop(name, None)
 os.execv(sys.argv[1], sys.argv[1:])
 """,
@@ -273,6 +274,58 @@ sys.exit(int(os.environ.get("FAKE_HERETIC_EXIT", "0")))
                 "HF_DATASETS_OFFLINE": "1",
             }.items():
                 self.assertEqual(invocation["env"][variable], value)
+
+    def test_spar_config_is_explicit_and_scoped(self) -> None:
+        for target in (("./My Model",), ("--target", "./My Model")):
+            result = self.invoke("--spar", *target)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            environment = self.read_invocation()["env"]
+            config = f"HERETIC_CONFIG_FILE={self.project / 'config.spar.toml'}"
+            self.assertIn(config, json.loads(self.adapter_log.read_text()))
+            self.assertIn(
+                "HERETIC_SPAR_MODE=1", json.loads(self.adapter_log.read_text())
+            )
+            self.assertEqual(
+                environment["HERETIC_CONFIG_FILE"],
+                str(self.project / "config.spar.toml"),
+            )
+            self.assertEqual(environment["HERETIC_SPAR_MODE"], "1")
+            self.assertNotIn("HERETIC_TRUSTED_MODEL_PATH", environment)
+
+        self.env["HERETIC_SPAR_MODE"] = "1"
+        self.assertEqual(self.invoke("./My Model").returncode, 0)
+        environment = self.read_invocation()["env"]
+        self.assertEqual(environment["HERETIC_CONFIG_FILE"], "custom config.toml")
+        self.assertNotIn("HERETIC_SPAR_MODE", environment)
+
+    def test_spar_and_fast_compose_and_benchmarks_fail(self) -> None:
+        trusted = self.project / "models" / "Matilda-Quokka-1-40B"
+        trusted.mkdir(parents=True)
+        for profile in ("--benchmark", "--benchmark-long"):
+            for args in (("--spar", profile), (profile, "--spar")):
+                result = self.invoke(*args, str(trusted))
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("--spar cannot be combined", result.stderr)
+                self.assert_no_execution()
+
+        result = self.invoke("--fast", str(trusted), "--spar", "--batch-size", "32")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        invocation = self.read_invocation()
+        self.assertEqual(invocation["env"]["HERETIC_QUOKKA_MODE"], "fast")
+        self.assertEqual(invocation["env"]["HERETIC_SPAR_MODE"], "1")
+        self.assertEqual(invocation["env"]["HERETIC_TRUSTED_MODEL_PATH"], str(trusted))
+        self.assertEqual(invocation["env"]["USE_HUB_KERNELS"], "0")
+        self.assertEqual(
+            invocation["argv"],
+            [
+                "--model",
+                str(trusted),
+                "--batch-size",
+                "32",
+                "--response-prefix",
+                "</think>\n\n",
+            ],
+        )
 
     def test_quokka_profiles_fail_for_untrusted_models_or_conflicting_flags(
         self,

@@ -44,6 +44,7 @@ import random
 import re
 import time
 import warnings
+from collections.abc import Iterator
 from importlib.metadata import version
 from os.path import commonprefix
 from pathlib import Path
@@ -79,7 +80,11 @@ from .config import (
 )
 from .evaluator import Evaluator
 from .model import QUOKKA_MODE_ENV, Model, get_model_class, quokka_mode
-from .modifier import load_and_init_modifiers
+from .modifier import (
+    ensure_fixed_schedule,
+    load_and_init_modifiers,
+    remaining_fixed_slots,
+)
 from .plugin import Context, is_builtin_plugin
 from .progress import work_status
 from .reproduce import (
@@ -103,6 +108,46 @@ from .utils import (
     upload_reproduce_folder,
 )
 from .v100 import require_v100
+
+_SPAR_PLUGIN = "heretic.modifiers.sparbliteration.Sparbliteration"
+
+
+def _uses_sparbliteration(settings: Settings) -> bool:
+    return any(config.plugin == _SPAR_PLUGIN for config in settings.modifiers)
+
+
+def _study_checkpoint_file(settings: Settings) -> str:
+    model_key = "".join(
+        c if (c.isalnum() or c in ["_", "-"]) else "--" for c in settings.model
+    )
+    # Keep existing ARA checkpoint paths and disambiguate Sparbliteration
+    # even when using a custom configuration in the ordinary directory.
+    if _uses_sparbliteration(settings):
+        model_key += "--sparbliteration"
+    return os.path.join(settings.study_checkpoint_dir, model_key + ".jsonl")
+
+
+def _validate_checkpoint_identity(saved: str | None, requested: Settings) -> None:
+    if saved is None:
+        if _uses_sparbliteration(requested):
+            raise ValueError(
+                "Checkpoint has no recorded settings. Use a separate study_checkpoint_dir."
+            )
+        return
+    stored = json.loads(saved)
+    stored_spar = any(
+        config.get("plugin") == _SPAR_PLUGIN for config in stored.get("modifiers", [])
+    )
+    if stored_spar or _uses_sparbliteration(requested):
+        restored = Settings.model_validate_init_only(stored, requested)
+        if (
+            restored.modifiers != requested.modifiers
+            or restored.model != requested.model
+        ):
+            raise ValueError(
+                "Checkpoint belongs to another model or modifier. "
+                "Use a separate study_checkpoint_dir."
+            )
 
 
 def obtain_export_strategy(
@@ -250,6 +295,12 @@ def run():
     benchmark_mode = profile in ("benchmark", "benchmark-long")
     if benchmark_mode and settings.evaluate_model is not None:
         raise RuntimeError("Quokka benchmark does not accept an evaluation model.")
+    if os.environ.get("HERETIC_SPAR_MODE") == "1" and (
+        not _uses_sparbliteration(settings) or benchmark_mode
+    ):
+        raise RuntimeError(
+            "--spar requires the Sparbliteration modifier without a benchmark."
+        )
 
     if settings.collect_reproducibles is not None:
         collect_reproducibles(settings.collect_reproducibles)
@@ -281,6 +332,12 @@ def run():
         settings = Settings.model_validate_init_only(
             reproduction_information["settings"], settings
         )
+        if os.environ.get("HERETIC_SPAR_MODE") == "1" and not _uses_sparbliteration(
+            settings
+        ):
+            raise RuntimeError(
+                "--spar requires Sparbliteration reproduction information."
+            )
 
     if settings.seed is None:
         settings.seed = random.randint(0, 2**32 - 1)
@@ -332,13 +389,7 @@ def run():
 
     os.makedirs(settings.study_checkpoint_dir, exist_ok=True)
 
-    study_checkpoint_file = os.path.join(
-        settings.study_checkpoint_dir,
-        "".join(
-            [(c if (c.isalnum() or c in ["_", "-"]) else "--") for c in settings.model]
-        )
-        + ".jsonl",
-    )
+    study_checkpoint_file = _study_checkpoint_file(settings)
 
     lock_obj = JournalFileOpenLock(study_checkpoint_file)
     backend = JournalFileBackend(study_checkpoint_file, lock_obj=lock_obj)
@@ -354,9 +405,12 @@ def run():
         and settings.evaluate_model is None
         and not reproduction_mode
     ):
+        _validate_checkpoint_identity(
+            existing_study.user_attrs.get("settings"), settings
+        )
         choices = []
 
-        if existing_study.user_attrs["finished"]:
+        if existing_study.user_attrs.get("finished", False):
             if settings.checkpoint_action is None:
                 print()
                 print(
@@ -422,12 +476,15 @@ def run():
             settings = Settings.model_validate_init_only(
                 json.loads(existing_study.user_attrs["settings"]), settings
             )
+            if _uses_sparbliteration(settings) and settings.seed is not None:
+                transformers.set_seed(settings.seed)
             if profile == "fast":
                 print("* Continuing with settings from the saved checkpoint.")
         elif action == "restart":
             os.unlink(study_checkpoint_file)
             backend = JournalFileBackend(study_checkpoint_file, lock_obj=lock_obj)
             storage = JournalStorage(backend)
+            existing_study = None
 
     if profile == "fast":
         print("Quokka fast mode: local Volta decode kernels where supported.")
@@ -697,6 +754,12 @@ def run():
     modifier_entry = modifier_entries[0]
     modifier = modifier_entry.modifier
     modifier_name = modifier_entry.name
+    max_trials: int | None = getattr(modifier, "max_trials", None)
+    if max_trials is not None and not reproduction_mode:
+        if max_trials < 1:
+            raise ValueError(f"{modifier_name} has no eligible candidates.")
+        settings.n_trials = min(settings.n_trials, max_trials)
+        print(f"* {modifier_name}: [bold]{max_trials}[/] unique candidates available")
 
     def write_plugin_settings_to_config() -> None:
         # Plugins may mutate their settings at any time (e.g. pinning dataset
@@ -717,11 +780,16 @@ def run():
     trial_index = 0
     start_index = 0
     start_time = time.perf_counter()
+    fixed_slots: Iterator[int] = iter(())
 
     def objective(trial: Trial) -> tuple[float, ...]:
         nonlocal trial_index
         trial_index += 1
-        trial.set_user_attr("index", trial_index)
+        if max_trials is None:
+            trial.set_user_attr("index", trial_index)
+        else:
+            trial.set_user_attr("index", trial.number + 1)
+            trial.set_user_attr("fixed_schedule_index", next(fixed_slots))
 
         ctx = Context(settings=settings, model=model)
         parameters = modifier.suggest_parameters(ctx, trial)
@@ -743,6 +811,12 @@ def run():
         objective_values = evaluator.get_objective_values(scores)
         for name, score in scores:
             print(f"  * [bold]{name}:[/] [green]{score.rich_display}[/]")
+
+        if max_trials is not None and not all(map(math.isfinite, objective_values)):
+            # Optuna marks NaN objectives as failed but accepts infinities.
+            # Keep either case off the Pareto front and out of adapter export.
+            print("[yellow]Skipping candidate with a non-finite objective.[/]")
+            return (math.nan,) * len(objective_values)
 
         elapsed_time = time.perf_counter() - start_time
         remaining_time = (elapsed_time / (trial_index - start_index)) * (
@@ -774,19 +848,57 @@ def run():
     objective_names = evaluator.get_objective_names()
     directions = evaluator.get_objective_directions()
 
+    def optimize_pending_trials() -> None:
+        nonlocal fixed_slots, trial_index, start_index, start_time
+        if max_trials is None:
+            n_pending = max(0, settings.n_trials - len(study.trials))
+        else:
+            pending = remaining_fixed_slots(study.trials, settings.n_trials)
+            fixed_slots = iter(pending)
+            n_pending = len(pending)
+            start_index = trial_index = settings.n_trials - n_pending
+            start_time = time.perf_counter()
+
+        if n_pending:
+            try:
+                study.optimize(objective_wrapper, n_trials=n_pending)
+            except KeyboardInterrupt:
+                # This also handles interrupts between objective evaluations.
+                pass
+
+        if max_trials is None:
+            finished = len(study.trials) >= settings.n_trials
+        else:
+            finished = not remaining_fixed_slots(study.trials, settings.n_trials)
+        study.set_user_attr("finished", finished)
+
     if not reproduction_mode:
-        study = optuna.create_study(
-            sampler=TPESampler(
-                n_startup_trials=settings.n_startup_trials,
-                n_ei_candidates=128,
-                multivariate=True,
-                seed=settings.seed,
-            ),
-            storage=storage,
-            directions=directions,
-            study_name="heretic",
-            load_if_exists=True,
+        sampler = TPESampler(
+            n_startup_trials=settings.n_startup_trials,
+            n_ei_candidates=128,
+            multivariate=True,
+            seed=settings.seed,
         )
+        spar = _uses_sparbliteration(settings)
+        if spar and existing_study is not None:
+            # create_study can append to a journal even when load_if_exists is
+            # set. A rejected resume must leave the saved study untouched.
+            study = optuna.load_study(
+                storage=storage, study_name="heretic", sampler=sampler
+            )
+        else:
+            study = optuna.create_study(
+                sampler=sampler,
+                storage=storage,
+                directions=directions,
+                study_name="heretic",
+                load_if_exists=True,
+            )
+        if spar:
+            candidates = modifier.fixed_schedule_parameters
+            if candidates is None:
+                raise ValueError("Sparbliteration has no fixed candidate identities.")
+            ensure_fixed_schedule(study, candidates)
 
         write_plugin_settings_to_config()
         study.set_user_attr("settings", settings.model_dump_json())
@@ -797,31 +909,24 @@ def run():
             print()
             print("Resuming existing study.")
 
-        try:
-            study.optimize(
-                objective_wrapper,
-                n_trials=settings.n_trials - len(study.trials),
-            )
-        except KeyboardInterrupt:
-            # This additional handler takes care of the small chance that KeyboardInterrupt
-            # is raised just between trials, which wouldn't be caught by the handler
-            # defined in objective_wrapper above.
-            pass
-
-        if len(study.trials) == settings.n_trials:
-            study.set_user_attr("finished", True)
+        optimize_pending_trials()
 
     trial_loop_active = True
 
     while trial_loop_active:
         if not reproduction_mode:
-            # If no trials at all have been evaluated, the study must have been stopped
-            # by pressing Ctrl+C while the first trial was running. In this case, we just
-            # re-raise the interrupt to invoke the standard handler defined below.
             completed_trials = [
                 t for t in study.trials if t.state == TrialState.COMPLETE
             ]
             if not completed_trials:
+                if max_trials is not None and any(
+                    t.state == TrialState.FAIL for t in study.trials
+                ):
+                    raise RuntimeError(
+                        "No fixed candidate completed successfully. Check the scores "
+                        "and numerical precision before starting a new study."
+                    )
+                # The user interrupted the first trial before it was evaluated.
                 raise KeyboardInterrupt
 
             # Best trials isn't sorted, so sort by all the scores in non-decreasing order.
@@ -850,6 +955,13 @@ def run():
                     name = score["name"]
                     value = Text.from_markup(score["score"]["rich_display"]).plain
                     score_parts.append(f"{name}: {value}")
+                if max_trials is not None:
+                    score_parts.extend(
+                        f"{name}: {value}"
+                        for name, value in modifier.render_trial_parameters(
+                            trial
+                        ).items()
+                    )
 
                 return f"{prefix} " + ", ".join(score_parts)
 
@@ -858,12 +970,18 @@ def run():
                 for trial in sorted_trials
             ]
 
-            choices.append(
-                Choice(
-                    title="Run additional trials",
-                    value="continue",
-                )
+            fixed_remaining = (
+                None
+                if max_trials is None
+                else len(remaining_fixed_slots(study.trials, max_trials))
             )
+            if fixed_remaining != 0:
+                choices.append(
+                    Choice(
+                        title="Run additional trials",
+                        value="continue",
+                    )
+                )
 
             if settings.enable_shell:
                 choices.append(
@@ -881,7 +999,14 @@ def run():
             )
 
             print()
-            print("[bold green]Optimization finished![/]")
+            if max_trials is not None and remaining_fixed_slots(
+                study.trials, settings.n_trials
+            ):
+                print("[yellow]Optimization interrupted.[/]")
+            else:
+                print("[bold green]Optimization finished![/]")
+            if fixed_remaining is not None:
+                print(f"* Remaining fixed candidates: [bold]{fixed_remaining}[/]")
 
             if settings.trial_index is None:
                 print()
@@ -948,21 +1073,22 @@ def run():
                     if n_additional_trials == 0:
                         continue
 
-                    settings.n_trials = len(study.trials) + n_additional_trials
+                    if max_trials is None:
+                        settings.n_trials = len(study.trials) + n_additional_trials
+                    else:
+                        available = len(remaining_fixed_slots(study.trials, max_trials))
+                        if available == 0:
+                            continue
+                        if n_additional_trials > available:
+                            print(f"* Only {available} fixed candidates remain.")
+                        settings.n_trials = (
+                            max_trials - available + min(n_additional_trials, available)
+                        )
                     write_plugin_settings_to_config()
                     study.set_user_attr("settings", settings.model_dump_json())
                     study.set_user_attr("finished", False)
 
-                    try:
-                        study.optimize(
-                            objective_wrapper,
-                            n_trials=settings.n_trials - len(study.trials),
-                        )
-                    except KeyboardInterrupt:
-                        pass
-
-                    if len(study.trials) == settings.n_trials:
-                        study.set_user_attr("finished", True)
+                    optimize_pending_trials()
 
                     break
 
@@ -1365,7 +1491,12 @@ def run():
                                 # These updates are deliberately *not* written to the journal,
                                 # because the purpose of the journal is continuing the study with
                                 # more trials, and potentially choosing a different export strategy.
-                                settings.n_trials = len(study.trials)
+                                current_n_trials = settings.n_trials
+                                settings.n_trials = (
+                                    len(study.trials)
+                                    if max_trials is None
+                                    else len(completed_trials)
+                                )
                                 current_export_strategy = settings.export_strategy
                                 settings.export_strategy = strategy
 
@@ -1383,6 +1514,8 @@ def run():
                                     )
                                 finally:
                                     settings.export_strategy = current_export_strategy
+                                    if max_trials is not None:
+                                        settings.n_trials = current_n_trials
 
                             print(f"Model uploaded to [bold]{repo_id}[/].")
 

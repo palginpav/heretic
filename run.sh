@@ -11,12 +11,14 @@ heretic="$root/.venv/bin/heretic"
 usage() {
     cat <<'HELP'
 Usage:
-  ./run.sh [--dry-run] [--fast|--benchmark|--benchmark-long] MODEL [HERETIC_OPTIONS...]
-  ./run.sh [--dry-run] [--fast|--benchmark|--benchmark-long] --target MODEL [HERETIC_OPTIONS...]
+  ./run.sh [--dry-run] [--spar] [--fast|--benchmark|--benchmark-long] MODEL [HERETIC_OPTIONS...]
+  ./run.sh [--dry-run] [--spar] [--fast|--benchmark|--benchmark-long] --target MODEL [HERETIC_OPTIONS...]
   ./run.sh --help
 
 MODEL is a local model directory or a Hugging Face model ID.
 All model invocations use run-on-v100. --dry-run prints the command only.
+--spar uses Sparbliteration with up to six fixed candidates and separate checkpoints.
+It can be combined with --fast, but not with either benchmark.
 --fast enables local Quokka Volta decode kernels, defaults to batch size 8
 and a fixed closing thinking tag (skipping automatic response-prefix discovery).
 Explicit --batch-size and --response-prefix override these defaults.
@@ -39,10 +41,12 @@ model=
 args=()
 show_help=0
 dry_run=0
+spar=0
 profile=
 while (( $# )); do
     case $1 in
         --dry-run) dry_run=1; shift; continue ;;
+        --spar) spar=1; shift; continue ;;
         --fast|--benchmark|--benchmark-long)
             [[ -z $profile || $profile == "${1#--}" ]] || fail "--fast, --benchmark and --benchmark-long are mutually exclusive"
             profile=${1#--}; shift; continue ;;
@@ -72,6 +76,7 @@ cache="$root/.cache"
 # Scope preapproved model code to this invocation's selected local directory.
 unset HERETIC_TRUSTED_MODEL_PATH
 unset HERETIC_QUOKKA_MODE
+unset HERETIC_SPAR_MODE
 # Explicit assignments inside the adapter survive sudo's environment filtering.
 project_env=(
     "PATH=$root/.venv/bin:/usr/bin:$PATH"
@@ -99,6 +104,11 @@ if (( show_help )); then
 fi
 
 [[ -n $model ]] || fail "Missing model target. See ./run.sh --help."
+if (( spar )); then
+    [[ $profile != benchmark && $profile != benchmark-long ]] || fail "--spar cannot be combined with --benchmark or --benchmark-long"
+    [[ -f $root/config.spar.toml ]] || fail "Missing $root/config.spar.toml"
+    project_env+=("HERETIC_CONFIG_FILE=$root/config.spar.toml" "HERETIC_SPAR_MODE=1")
+fi
 # Resolve existing local directories from the caller's working directory.
 if [[ -d $model ]]; then
     model=$(realpath -- "$model")

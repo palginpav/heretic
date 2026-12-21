@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2025-2026  Philipp Emanuel Weidmann <pew@worldwidemann.com> + contributors
 
+import json
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Any, Generic, Protocol, TypeVar, get_args
 
-from optuna import Trial
-from optuna.trial import FrozenTrial
+from optuna import Study, Trial
+from optuna.trial import FrozenTrial, TrialState
 from pydantic import BaseModel
 
 from .config import (
@@ -39,6 +40,14 @@ class Modifier(Plugin, ABC, Generic[Parameters]):
     Modifiers modify models based on an implementation-dependent set of optimizable parameters.
 
     Examples: Standard abliteration, ARA, SOMA, etc.
+
+    Finite modifiers may expose an integer `max_trials` after initialization.
+    Their `suggest_parameters` method should use the `fixed_schedule_index`
+    trial user attribute (falling back to `trial.number`). This lets Heretic
+    retry an interrupted slot in a deterministic schedule.
+
+    Finite modifiers may expose `fixed_schedule_parameters`, the ordered list
+    of serialized candidate identities for all slots, including untried slots.
     """
 
     @property
@@ -57,6 +66,11 @@ class Modifier(Plugin, ABC, Generic[Parameters]):
         base_class = self.__class__.__orig_bases__[0]  # ty:ignore[unresolved-attribute]
         generic_type = get_args(base_class)[0]
         return generic_type
+
+    @property
+    def fixed_schedule_parameters(self) -> list[dict[str, Any]] | None:
+        """Return checkpoint identities for a fixed schedule, when supported."""
+        return None
 
     def __init__(
         self,
@@ -96,6 +110,67 @@ class Modifier(Plugin, ABC, Generic[Parameters]):
         return self.parameters_class.from_dict(
             trial.user_attrs["parameters"]
         ).to_presentation_dict()
+
+
+def remaining_fixed_slots(trials: list[FrozenTrial], target: int) -> list[int]:
+    """Return pending deterministic slots, ignoring interrupted attempts."""
+    consumed = {
+        trial.user_attrs.get("fixed_schedule_index", trial.number)
+        for trial in trials
+        # A failed objective (e.g. nonfinite score) still consumes its slot.
+        # Ctrl+C prunes the active trial, and a hard stop can leave it running.
+        if trial.state in (TrialState.COMPLETE, TrialState.FAIL)
+    }
+    return [slot for slot in range(target) if slot not in consumed]
+
+
+def ensure_fixed_schedule(study: Study, candidates: list[dict[str, Any]]) -> None:
+    """Validate persisted candidate identities, or initialize an empty study."""
+    key = "fixed_schedule_parameters"
+    attrs = study.user_attrs
+    trials = study.trials
+    guidance = "Use a fresh study_checkpoint_dir."
+    if key not in attrs:
+        if trials:
+            raise ValueError(f"Checkpoint has no fixed candidate signature. {guidance}")
+        study.set_user_attr(key, candidates)
+        return
+
+    # Canonical JSON also distinguishes integer and boolean values and checks
+    # the complete ordered list independently of dict key order.
+    if json.dumps(attrs[key], sort_keys=True) != json.dumps(candidates, sort_keys=True):
+        raise ValueError(f"Checkpoint fixed candidate signature changed. {guidance}")
+
+    consumed: set[int] = set()
+    for trial in trials:
+        slot = trial.user_attrs.get("fixed_schedule_index")
+        terminal = trial.state in (TrialState.COMPLETE, TrialState.FAIL)
+        if (
+            "fixed_schedule_index" not in trial.user_attrs
+            and not terminal
+            and "parameters" not in trial.user_attrs
+        ):
+            # A hard stop immediately after trial creation may precede the
+            # assignment of its logical slot. It has not consumed any slot.
+            continue
+        if type(slot) is not int or not 0 <= slot < len(candidates):
+            raise ValueError(
+                f"Checkpoint trial {trial.number} has an invalid fixed candidate slot. {guidance}"
+            )
+        if terminal:
+            if slot in consumed:
+                raise ValueError(
+                    f"Checkpoint has multiple finished attempts for fixed candidate slot {slot}. {guidance}"
+                )
+            consumed.add(slot)
+        if (
+            trial.state == TrialState.COMPLETE or "parameters" in trial.user_attrs
+        ) and json.dumps(
+            trial.user_attrs.get("parameters"), sort_keys=True
+        ) != json.dumps(candidates[slot], sort_keys=True):
+            raise ValueError(
+                f"Checkpoint trial {trial.number} has mismatched fixed candidate parameters. {guidance}"
+            )
 
 
 @dataclass
