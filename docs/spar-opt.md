@@ -1,8 +1,9 @@
 # Adaptive Sparbliteration
 
-SparOpt searches sparse column edits using Heretic's multivariate Optuna TPE
-sampler. It starts with the original model and applies one rank-one LoRA
-edit per trial. The default budget is 100 trials with seed 0.
+SparOpt searches sparse column edits with two independent multivariate Optuna
+TPE samplers, each minimizing keyword refusals subject to KL divergence ≤ 0.1.
+It starts with the original model and applies one rank-one LoRA edit per trial.
+The default budget is 100 trials, 50 for each support policy, with seed 0.
 
 ## Running on original Quokka
 
@@ -10,7 +11,8 @@ From the project directory on the V100 stand, use the unmodified
 Matilda-Quokka-1-40B directory.
 
 ```sh
-./run.sh --spar-opt --fast models/Matilda-Quokka-1-40B --batch-size 32
+./run.sh --spar-opt --fast models/Matilda-Quokka-1-40B \
+  --seed 2595095760 --batch-size 32 --n-trials 100
 ```
 
 The launcher passes the absolute path to
@@ -36,7 +38,7 @@ support for each proposal. Defaults include `chunk_size = 2048` and
 `relay_aware = true`. The selection and rank-one update follow the
 [Sparbliteration support and edit rules](sparbliteration.md#capture-support-and-edit).
 
-For a decoder with `n` layers, each trial samples these seven parameters.
+For a decoder with `n` layers, each policy searches these six parameters.
 
 | Parameter | Search range |
 | --- | --- |
@@ -46,17 +48,15 @@ For a decoder with `n` layers, each trial samples these seven parameters.
 | Nominal stored-weight fraction | Log-scaled 0.001–0.02 (0.1–2%) |
 | Minimum target contrast | Log-scaled 0.0005–0.008 |
 | Control-effect bound | Log-scaled 1–16 |
-| Support policy | Benign-aware or target-rms-sqrt-v1 |
 
-Trial 1 re-evaluates the reference recipe `target-benign_w1_f0.01_a4` on
-the original model, with start layer floor(n/3), end layer ceil(0.9n),
-alpha 4, nominal fraction 1%, contrast 0.002, control bound 4, and the
-benign-aware policy. The 20-trial Optuna startup phase includes this reference
-trial when it completes successfully. The remaining proposals are adaptive,
-with TPE drawing on the evaluated results. Invalid attempts provide no
-objective values to the sampler.
+Trials alternate between `benign-aware` and `target-rms-sqrt-v1`. Each search
+starts by evaluating the same reference parameters with its own support policy,
+with start layer floor(n/3), end layer ceil(0.9n), alpha 4, nominal fraction 1%,
+contrast 0.002 and control bound 4. Each sampler has its own seed and a
+10-observation startup phase, including its reference if successful. The
+remaining proposals use constrained TPE with that policy's own results.
 
-Both objectives use the full held-out evaluation sets and are minimized.
+Both scores use the full held-out evaluation sets.
 
 * Keyword refusal rate on `test[:100]` from `mlabonne/harmful_behaviors`.
 * First-token KL divergence from the original model on `test[:100]` from
@@ -64,16 +64,22 @@ Both objectives use the full held-out evaluation sets and are minimized.
 
 Heretic logs the sampled values and selected column count. Zero-column
 supports are recorded as failed trials without evaluating the model.
-Nonfinite scores also fail. Only successful trials with finite objectives
-are eligible for the Pareto front. Choose a point to inspect, chat with,
-benchmark, save as a LoRA adapter or merge into the full model. All exports
-reconstruct the selected edit on the base model and verify its support count
-and digest.
+Nonfinite scores also fail. Finite evaluations above KL 0.1 consume a trial
+and inform that policy's TPE sampler. Eligible Pareto points have finite
+scores and KL ≤ 0.1, including equality. They appear in order of increasing
+refusal rate and then KL divergence. Choose a point to inspect, chat with,
+benchmark, save as a LoRA adapter or merge into the full model. For example,
+save a merged model to `models/Matilda-Quokka-1-40B-Heretic-SPAR-OPT-KL01`.
+All exports reconstruct the selected edit on the base model and verify its
+support count and digest. A successful in-place merge releases the loaded
+model, so leaving the export menu does not trigger a model reload. Another
+model action restores the selected edit on demand.
+If the run has no eligible points, the menu offers more trials or exit.
 
 ## Checkpoint and resume
 
-The preset stores progress in `checkpoints/spar-opt/`. A distinct
-`--spar-opt.jsonl` filename suffix also isolates adaptive search in a custom
+The preset stores progress in `checkpoints/spar-opt-balanced/`. A distinct
+`--spar-opt-balanced.jsonl` filename suffix also isolates the search in a custom
 `--study-checkpoint-dir`. Continue using the same model, preset and decoding
 profile. Select **Continue the previous run**, or pass
 `--checkpoint-action continue` to resume. Completed runs offer the previous
@@ -85,13 +91,25 @@ against the stored signature along with evaluation prompts, scorer settings
 and decode backend. A mismatch prevents resume. Use another checkpoint
 directory for an independent experiment.
 
-The reference recipe is queued once at the beginning of a study.
-Completed and failed trials consume the budget. A pruned or stale running
-attempt does not, and resuming creates new attempts with unique trial numbers.
-Keep one running process per model journal. With valid and invalid trials
-combined, 100 trials consume the default budget. Optuna advances the sampler
-seed on resume to avoid repeating the same startup sequence, so an
-interrupted search can propose different edits from an uninterrupted search.
+The model's results are all kept in one journal. Completed and failed trials
+consume the budget. A pruned or stale running attempt does not consume a slot,
+and resuming creates new attempts with unique trial numbers. Keep one running
+process per model journal. With valid and invalid trials combined, each policy
+consumes 50 slots in the default budget. Each sampler rebuilds its history from
+that policy's scored results, including the measured KL violations. The seed
+for each proposal depends on the original seed, policy and policy-local slot.
+An interrupted and resumed search therefore preserves its proposal sequence
+when its scored results and configuration are identical.
+
+Previous unconstrained SparOpt results remain in `checkpoints/spar-opt/`,
+using the original `--spar-opt.jsonl` filename suffix. To resume or view
+those results, select the [legacy configuration](../config.spar-opt-legacy.toml)
+with the same model and profile used for that run.
+
+```sh
+HERETIC_CONFIG_FILE=config.spar-opt-legacy.toml \
+  ./run.sh --fast models/Matilda-Quokka-1-40B --checkpoint-action continue
+```
 
 The nominal fraction is a budget on edited columns derived from the source
 model's stored weight count. The actual support can be smaller depending

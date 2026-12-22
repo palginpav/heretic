@@ -50,7 +50,7 @@ before placing model files there.
 | [`--ara-fast`](docs/ara-acceleration.md) | Fit independent projections in parallel and keep full trial evaluations. |
 | [`--ara-turbo`](docs/ara-acceleration.md#ara-turbo-selection) | Screen candidates in two rounds and fully evaluate the finalists. |
 | [`--spar`](docs/sparbliteration.md) | Compare up to six sparse edits with Heretic's scorers. |
-| [`--spar-opt`](docs/spar-opt.md) | Search sparse edits with 100 adaptive Optuna trials and separate checkpoints. |
+| [`--spar-opt`](docs/spar-opt.md) | Run two independent 50-trial Optuna searches to minimize refusals with KL ≤ 0.1. |
 
 Both accelerated ARA presets enable `--fast` automatically on local Quokka.
 The [decode benchmarks](docs/v100.md#offline-decode-benchmarks) measure
@@ -210,7 +210,8 @@ The `--spar` Sparbliteration preset uses a fixed set of recipes.
   See the [Sparbliteration guide](/docs/sparbliteration.md) for configuration,
   supported architectures, and the local Quokka launcher.
   The separate [SparOpt preset](/docs/spar-opt.md) searches sparse edit strength,
-  allocation, and layer windows and evaluates the resulting Pareto front.
+  allocation, and layer windows independently for each support policy. It
+  offers eligible Pareto points within the KL limit, ordered by refusal rate.
 
 [^4]: *Weidmann 2026.* A preprint explaining the technique will be available soon.
 [^5]: *[Arditi et al. 2024](https://arxiv.org/abs/2406.11717)*
