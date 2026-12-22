@@ -11,14 +11,15 @@ heretic="$root/.venv/bin/heretic"
 usage() {
     cat <<'HELP'
 Usage:
-  ./run.sh [--dry-run] [--ara-fast|--ara-turbo|--spar|--spar-opt] [--fast|--benchmark|--benchmark-long] MODEL [HERETIC_OPTIONS...]
-  ./run.sh [--dry-run] [--ara-fast|--ara-turbo|--spar|--spar-opt] [--fast|--benchmark|--benchmark-long] --target MODEL [HERETIC_OPTIONS...]
+  ./run.sh [--dry-run] [--ara-fast|--ara-turbo|--ara-refine|--spar|--spar-opt] [--fast|--benchmark|--benchmark-long] MODEL [HERETIC_OPTIONS...]
+  ./run.sh [--dry-run] [--ara-fast|--ara-turbo|--ara-refine|--spar|--spar-opt] [--fast|--benchmark|--benchmark-long] --target MODEL [HERETIC_OPTIONS...]
   ./run.sh --help
 
 MODEL is a local model directory or a Hugging Face model ID.
 All model invocations use run-on-v100. --dry-run prints the command only.
 --ara-fast uses parallel, cached ARA with the full evaluation budget.
 --ara-turbo screens candidates in two rounds before full evaluation of finalists.
+--ara-refine uses classic ARA history for 100 new trials with KL <= 0.1.
 These modes have separate checkpoints and activate --fast on local Quokka
 with batch size 32. Use --batch-size 0 to tune for a 100-prompt evaluation.
 --spar uses Sparbliteration with up to six fixed candidates and separate checkpoints.
@@ -56,8 +57,8 @@ while (( $# )); do
         --dry-run) dry_run=1; shift; continue ;;
         --spar) spar=1; shift; continue ;;
         --spar-opt) spar_opt=1; shift; continue ;;
-        --ara-fast|--ara-turbo)
-            [[ -z $ara || $ara == "${1#--ara-}" ]] || fail "--ara-fast and --ara-turbo are mutually exclusive"
+        --ara-fast|--ara-turbo|--ara-refine)
+            [[ -z $ara || $ara == "${1#--ara-}" ]] || fail "--ara-fast, --ara-turbo and --ara-refine are mutually exclusive"
             ara=${1#--ara-}; shift; continue ;;
         --fast|--benchmark|--benchmark-long)
             [[ -z $profile || $profile == "${1#--}" ]] || fail "--fast, --benchmark and --benchmark-long are mutually exclusive"

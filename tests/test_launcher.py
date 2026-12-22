@@ -23,7 +23,7 @@ class LauncherTests(unittest.TestCase):
         self.project.mkdir()
         self.launcher = self.project / "run.sh"
         shutil.copy2(ROOT / "run.sh", self.launcher)
-        for preset in ("spar", "spar-opt", "ara-fast", "ara-turbo"):
+        for preset in ("spar", "spar-opt", "ara-fast", "ara-turbo", "ara-refine"):
             shutil.copy2(ROOT / f"config.{preset}.toml", self.project)
         self.caller = self.work / "caller"
         self.caller.mkdir()
@@ -300,14 +300,17 @@ sys.exit(int(os.environ.get("FAKE_HERETIC_EXIT", "0")))
         self.assertNotIn("HERETIC_SPAR_MODE", environment)
 
     def test_accelerated_ara_modes_are_exclusive(self) -> None:
-        for mode in ("--ara-fast", "--ara-turbo"):
+        for mode in ("--ara-fast", "--ara-turbo", "--ara-refine"):
             for other in ("--spar", "--benchmark", "--benchmark-long"):
                 result = self.invoke(mode, other, "./My Model")
                 self.assertNotEqual(result.returncode, 0)
                 self.assert_no_execution()
-        self.assertNotEqual(
-            self.invoke("--ara-fast", "--ara-turbo", "./My Model").returncode, 0
-        )
+        for left, right in (
+            ("--ara-fast", "--ara-turbo"),
+            ("--ara-fast", "--ara-refine"),
+            ("--ara-turbo", "--ara-refine"),
+        ):
+            self.assertNotEqual(self.invoke(left, right, "./My Model").returncode, 0)
         self.assert_no_execution()
 
     def test_spar_opt_composes_with_fast_and_scopes_its_preset(self) -> None:
@@ -356,6 +359,7 @@ sys.exit(int(os.environ.get("FAKE_HERETIC_EXIT", "0")))
             "--spar",
             "--ara-fast",
             "--ara-turbo",
+            "--ara-refine",
             "--benchmark",
             "--benchmark-long",
         ):
@@ -369,7 +373,7 @@ sys.exit(int(os.environ.get("FAKE_HERETIC_EXIT", "0")))
     def test_accelerated_ara_scopes_quokka_and_preserves_overrides(self) -> None:
         trusted = self.project / "models" / "Matilda-Quokka-1-40B"
         trusted.mkdir(parents=True)
-        for mode in ("fast", "turbo"):
+        for mode in ("fast", "turbo", "refine"):
             option = f"--ara-{mode}"
             result = self.invoke(option, "--target", str(trusted))
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -402,6 +406,23 @@ sys.exit(int(os.environ.get("FAKE_HERETIC_EXIT", "0")))
             self.assertNotIn("HERETIC_QUOKKA_MODE", run["env"])
             self.assertNotIn("HERETIC_TRUSTED_MODEL_PATH", run["env"])
             self.assertEqual(run["argv"], ["--model", str(self.model)])
+
+    def test_refine_source_and_parents_are_forwarded(self) -> None:
+        trusted = self.project / "models" / "Matilda-Quokka-1-40B"
+        trusted.mkdir(parents=True)
+        opts = [
+            "--ara-refine-source",
+            "journal with spaces.jsonl",
+            "--ara-refine-parents",
+            "[50,81,100]",
+        ]
+        result = self.invoke("--ara-refine", str(trusted), *opts)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        args = self.read_invocation()["argv"]
+        self.assertEqual(args[2 : 2 + len(opts)], opts)
+        self.assertIn(
+            "HERETIC_ARA_MODE=refine", json.loads(self.adapter_log.read_text())
+        )
 
     def test_accelerated_ara_marker_is_invocation_local(self) -> None:
         self.env["HERETIC_ARA_MODE"] = "turbo"

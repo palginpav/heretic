@@ -1,0 +1,16 @@
+# See docs/ara-refine.md for historical initialization and checkpoint behavior.
+modifiers = [{ plugin = "heretic.modifiers.ara_refine.RefineARA" }]
+study_checkpoint_dir = "checkpoints/ara-refine"
+n_trials = 100
+n_startup_trials = 0
+
+[modifier.RefineARA]
+workers = 0
+cache_mib = 4096
+rebalance = true
+profile = true
+preserve_row_magnitudes = true
+dense_row_norms = true
+lora_rank = 50
+n_optimization_steps = 5
+max_iter = 20

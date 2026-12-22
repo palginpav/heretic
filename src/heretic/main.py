@@ -111,6 +111,8 @@ from .utils import (
 from .v100 import require_v100
 
 if TYPE_CHECKING:
+    from .ara_history import History
+    from .ara_refine_search import RefineSampler
     from .modifiers.ara import Parameters as ARAParameters
     from .modifiers.spar_opt import Parameters as SparOptParameters
     from .modifiers.spar_opt import SparOpt
@@ -120,12 +122,14 @@ _SPAR_OPT_PLUGIN = "heretic.modifiers.spar_opt.SparOpt"
 _ARA_PROFILES = {
     "heretic.modifiers.ara_accel.FastARA": "fast",
     "heretic.modifiers.ara_accel.TurboARA": "turbo",
+    "heretic.modifiers.ara_refine.RefineARA": "refine",
 }
 
 
 def _ara_mode(settings: Settings) -> str | None:
-    if len(settings.modifiers) == 1:
-        return _ARA_PROFILES.get(settings.modifiers[0].plugin)
+    modifiers = getattr(settings, "modifiers", ())
+    if len(modifiers) == 1:
+        return _ARA_PROFILES.get(modifiers[0].plugin)
     return None
 
 
@@ -159,10 +163,12 @@ def _uses_spar_opt(settings: Settings) -> bool:
     )
 
 
+def _checkpoint_model_key(model: str) -> str:
+    return "".join(c if (c.isalnum() or c in ["_", "-"]) else "--" for c in model)
+
+
 def _study_checkpoint_file(settings: Settings) -> str:
-    model_key = "".join(
-        c if (c.isalnum() or c in ["_", "-"]) else "--" for c in settings.model
-    )
+    model_key = _checkpoint_model_key(settings.model)
     # Keep existing ARA checkpoint paths and disambiguate Sparbliteration
     # even when using a custom configuration in the ordinary directory.
     if _uses_spar_opt(settings):
@@ -176,6 +182,145 @@ def _study_checkpoint_file(settings: Settings) -> str:
     elif mode := _ara_mode(settings):
         model_key += f"--ara-{mode}"
     return os.path.join(settings.study_checkpoint_dir, model_key + ".jsonl")
+
+
+def _refine_source_path(settings: Settings, checkpoint: str) -> Path:
+    source = Path(
+        settings.ara_refine_source
+        or (Path("checkpoints") / (_checkpoint_model_key(settings.model) + ".jsonl"))
+    ).resolve()
+    target = Path(checkpoint).resolve()
+    if source == target or (
+        target.exists() and source.exists() and target.samefile(source)
+    ):
+        raise ValueError(
+            "ARA refinement source and target checkpoint must be different files."
+        )
+    return source
+
+
+def _refine_search_identity(history: "History") -> dict[str, Any]:
+    from .ara_history import KL_LIMIT
+
+    return {
+        "version": 1,
+        "source_digest": history.digest,
+        "parents": [parent.index for parent in history.parents],
+        "kl_limit": KL_LIMIT,
+        "seed": history.seed,
+    }
+
+
+def _validate_refine_trials(
+    study: optuna.Study,
+    history: "History",
+    sampler: "RefineSampler",
+    objective_names: list[str],
+) -> None:
+    from .ara_history import KL_LIMIT
+    from .ara_refine_search import arm_for_slot, terminal_trials
+
+    attempted = {
+        tuple(sorted(obs.parameters.to_dict().items())) for obs in history.observations
+    }
+    terminals = {trial.number for trial in terminal_trials(study)}
+    slot = 0
+    for trial in study.get_trials(deepcopy=False):
+        attrs = trial.user_attrs
+        terminal = trial.number in terminals
+        arm = arm_for_slot(slot, history)
+        try:
+            if (terminal or "refine_arm" in attrs) and attrs.get("refine_arm") != arm:
+                raise ValueError("unexpected arm allocation")
+            if (terminal or "index" in attrs) and (
+                type(attrs.get("index")) is not int
+                or attrs["index"] != trial.number + 1
+            ):
+                raise ValueError("invalid display trial index")
+            # Optuna commits FAIL even if a reload or suggest_* call raises
+            # before we have an edit to record. Charge this slot, but never
+            # treat the unfinished proposal as an evaluation.
+            if trial.state == TrialState.FAIL and "parameters" not in attrs:
+                if (
+                    "refine_parameters_digest" in attrs
+                    or "scores" in attrs
+                    or "refine_rejected_kl" in attrs
+                    or trial.values is not None
+                    or trial.constraints
+                ):
+                    raise ValueError("incomplete proposal with saved evaluation data")
+                sampler.validate_parameters(trial.params, arm, partial=True)
+                if trial.distributions != {
+                    key: sampler.distributions[key] for key in trial.params
+                }:
+                    raise ValueError("partial parameter distributions changed")
+            elif terminal or "parameters" in attrs:
+                params = attrs.get("parameters")
+                if not isinstance(params, dict) or params != trial.params:
+                    raise ValueError("sampled parameters differ from saved edit")
+                sampler.validate_parameters(params, arm)
+                if trial.distributions != sampler.distributions:
+                    raise ValueError("classic parameter distributions changed")
+                if (terminal or "refine_parameters_digest" in attrs) and (
+                    attrs.get("refine_parameters_digest") != _parameters_digest(params)
+                ):
+                    raise ValueError("parameter identity changed")
+                if terminal:
+                    key = tuple(sorted(params.items()))
+                    if key in attempted:
+                        raise ValueError("duplicate historical or new attempted edit")
+                    attempted.add(key)
+            if trial.state == TrialState.COMPLETE:
+                refusals, kl = _refine_score_values(trial, objective_names, KL_LIMIT)
+                if trial.values != [refusals, kl] or trial.constraints != {
+                    "kl": kl - KL_LIMIT
+                }:
+                    raise ValueError("invalid score or constraint identity")
+                if "refine_rejected_kl" in attrs:
+                    raise ValueError("complete trial marked as KL-rejected")
+            elif terminal and "refine_rejected_kl" in attrs:
+                kl = attrs["refine_rejected_kl"]
+                if (
+                    trial.state != TrialState.PRUNED
+                    or type(kl) not in (int, float)
+                    or not math.isfinite(kl)
+                    or kl <= KL_LIMIT
+                    or trial.values is not None
+                    or trial.constraints != {"kl": kl - KL_LIMIT}
+                    or "scores" in attrs
+                ):
+                    raise ValueError("invalid KL-only rejection")
+            elif trial.state == TrialState.FAIL and (
+                "scores" in attrs or trial.values is not None
+            ):
+                raise ValueError("failed trial has objective scores")
+        except (ValueError, KeyError, TypeError, OverflowError) as error:
+            raise ValueError(
+                f"Invalid ARA refinement trial {trial.number + 1}: {error}"
+            ) from error
+        if terminal:
+            slot += 1
+
+
+def _refine_score_values(
+    trial: FrozenTrial, names: list[str], limit: float
+) -> tuple[float, float]:
+    records = trial.user_attrs.get("scores")
+    if not isinstance(records, list) or [record["name"] for record in records] != names:
+        raise ValueError("Invalid ARA refinement scores.")
+    refusals, kl = (record["score"]["value"] for record in records)
+    if (
+        type(refusals) not in (int, float)
+        or type(kl) not in (int, float)
+        or not math.isfinite(refusals)
+        or not math.isfinite(kl)
+        or not 0 <= refusals <= 1
+        or not 0 <= kl <= limit
+    ):
+        raise ValueError(
+            f"ARA refinement requires finite scores and KL ≤ {limit} for export."
+        )
+    return refusals, kl
 
 
 def _validate_checkpoint_identity(saved: str | None, requested: Settings) -> None:
@@ -220,7 +365,7 @@ def _terminal_trial_count(study: optuna.Study) -> int:
     )
 
 
-def _spar_opt_parameters_digest(data: dict[str, Any]) -> str:
+def _parameters_digest(data: dict[str, Any]) -> str:
     encoded = json.dumps(data, sort_keys=True, separators=(",", ":"), allow_nan=False)
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
@@ -269,7 +414,7 @@ def _validate_spar_opt_history(
                     raise ValueError("sampled parameters differ from the stored edit")
                 if (
                     "spar_opt_parameters_digest" in attrs
-                    and fingerprint != _spar_opt_parameters_digest(data)
+                    and fingerprint != _parameters_digest(data)
                 ):
                     raise ValueError("stored edit identity digest differs")
             elif "spar_opt_parameters_digest" in attrs:
@@ -493,6 +638,25 @@ def run():
         raise RuntimeError(
             "The requested ARA mode requires its matching modifier without a benchmark."
         )
+    refine = _ara_mode(settings) == "refine"
+    if any(
+        _ARA_PROFILES.get(config.plugin) == "refine"
+        for config in getattr(settings, "modifiers", ())
+    ) and (
+        not refine
+        or benchmark_mode
+        or settings.evaluate_model is not None
+        or settings.collect_reproducibles is not None
+    ):
+        raise RuntimeError(
+            "ARA refinement requires one modifier without benchmark or evaluation mode."
+        )
+    if (
+        getattr(settings, "ara_refine_source", None) is not None
+        and not refine
+        and settings.reproduce is None
+    ):
+        raise ValueError("--ara-refine-source requires the ARA refinement modifier.")
     if benchmark_mode and settings.evaluate_model is not None:
         raise RuntimeError("Quokka benchmark does not accept an evaluation model.")
     if os.environ.get("HERETIC_SPAR_MODE") == "1" and (
@@ -558,15 +722,34 @@ def run():
         if spar_opt and len(settings.modifiers) != 1:
             raise RuntimeError("SparOpt requires exactly one modifier.")
 
+    refine = _ara_mode(settings) == "refine"
+    history = None
+    if refine:
+        from .ara_history import KL_LIMIT, load_history
+
+        if not reproduction_mode:
+            source_path = _refine_source_path(
+                settings, _study_checkpoint_file(settings)
+            )
+            history = load_history(source_path, settings, settings.ara_refine_parents)
+            settings.seed = history.seed
+            if settings.n_startup_trials != 0:
+                raise ValueError(
+                    "ARA refinement uses historical observations and requires n_startup_trials=0."
+                )
+        refine_limit: float | None = KL_LIMIT
+    else:
+        refine_limit = None
     kl_limit = settings.spar_opt_kl_limit if spar_opt else None
-    if kl_limit is not None and [
+    if (kl_limit is not None or refine) and [
         (s.plugin, s.optimization) for s in settings.scorers
     ] != [
         ("heretic.scorers.keyword_rate.KeywordRate", "minimize"),
         ("heretic.scorers.kl_divergence.KLDivergence", "minimize"),
     ]:
+        kind = "ARA refinement" if refine else "Balanced SparOpt"
         raise ValueError(
-            "Balanced SparOpt requires KeywordRate then KLDivergence, both minimized."
+            f"{kind} requires KeywordRate then KLDivergence, both minimized."
         )
     if settings.seed is None:
         settings.seed = random.randint(0, 2**32 - 1)
@@ -618,7 +801,10 @@ def run():
 
     study_checkpoint_file = _study_checkpoint_file(settings)
     existing_study = None
-    if not (spar_opt and (reproduction_mode or settings.evaluate_model is not None)):
+    if not (
+        (spar_opt or refine)
+        and (reproduction_mode or settings.evaluate_model is not None)
+    ):
         os.makedirs(settings.study_checkpoint_dir, exist_ok=True)
         lock_obj = JournalFileOpenLock(study_checkpoint_file)
         backend = JournalFileBackend(study_checkpoint_file, lock_obj=lock_obj)
@@ -707,9 +893,25 @@ def run():
 
         if action == "continue":
             requested = settings
-            settings = Settings.model_validate_init_only(
+            restored = Settings.model_validate_init_only(
                 json.loads(existing_study.user_attrs["settings"]), settings
             )
+            if history is not None:
+                if (
+                    existing_study.study_name != "heretic"
+                    or existing_study.user_attrs.get("refine_search")
+                    != _refine_search_identity(history)
+                    or restored.ara_refine_parents != requested.ara_refine_parents
+                    or restored.seed != history.seed
+                ):
+                    raise ValueError(
+                        "ARA refinement source, parents or search identity changed. Use a fresh study_checkpoint_dir."
+                    )
+                # The current settings have already been checked and pinned to the
+                # source journal. Use the saved budget and the current export choices.
+                settings.n_trials = restored.n_trials
+            else:
+                settings = restored
             if spar_opt:
                 # Resume the saved search configuration, while taking export/menu
                 # choices (including explicitly selecting a Pareto point) from
@@ -745,7 +947,7 @@ def run():
                 f"* Independent TPE searches: {(settings.n_trials + 1) // 2} benign-aware, "
                 f"{settings.n_trials // 2} RMS. Minimize refusals with KL ≤ {kl_limit}."
             )
-    retry_interrupted = ara_mode == "fast" or spar_opt
+    retry_interrupted = ara_mode in ("fast", "refine") or spar_opt
     if ara_mode is not None:
         print(
             f"ARA {ara_mode} mode. Checkpoint: [bold]{escape(study_checkpoint_file)}[/]"
@@ -754,6 +956,22 @@ def run():
             print(
                 "* Experimental screening. Only full evaluations are eligible for export."
             )
+        if history is not None:
+            print(
+                f"* Loaded {len(history.observations)} classic ARA trials from {escape(str(source_path))}."
+            )
+            for parent in history.parents:
+                print(
+                    f"  * Parent trial {parent.index}: refusal rate {parent.refusals:.6g}, KL {parent.kl:.6g}."
+                )
+            original_best = min(
+                (obs for obs in history.observations if obs.kl <= KL_LIMIT),
+                key=lambda obs: (obs.refusals, obs.kl),
+            )
+            print(
+                f"* Classic best under KL ≤ {KL_LIMIT}: trial {original_best.index}, refusal rate {original_best.refusals:.6g}, KL {original_best.kl:.6g}."
+            )
+            print("* New trial allocations: 30%, 25%, 25% by parent, 20% common.")
     if profile == "fast":
         print("Quokka fast mode: local Volta decode kernels where supported.")
         print(f"* Batch size: [bold]{settings.batch_size}[/] (0 = automatic)")
@@ -1055,13 +1273,32 @@ def run():
     fixed_slots: Iterator[int] = iter(())
     finalists: list[ARAParameters] | None = None
 
+    def terminal_count(study: optuna.Study) -> int:
+        if history is not None:
+            from .ara_refine_search import terminal_trials
+
+            return len(terminal_trials(study))
+        return _terminal_trial_count(study)
+
     def trial_budget() -> int:
         # Turbo keeps its original screening pool size in the saved settings.
         return len(finalists) if finalists is not None else settings.n_trials
 
+    def render_parameters(trial: Trial | FrozenTrial) -> dict[str, str]:
+        rendered = modifier.render_trial_parameters(trial)
+        if refine:
+            rendered["steer_bad_behavior_weight"] = (
+                f"{trial.user_attrs['parameters']['steer_bad_behavior_weight']:.8g}"
+            )
+        return rendered
+
     def objective(trial: Trial) -> tuple[float, ...]:
         nonlocal trial_index
         trial_index += 1
+        if history is not None:
+            from .ara_refine_search import arm_for_slot
+
+            trial.set_user_attr("refine_arm", arm_for_slot(trial_index - 1, history))
         if kl_limit is not None:
             from .spar_search import policy_for_slot
 
@@ -1092,17 +1329,22 @@ def run():
         ):
             raise RuntimeError("SparOpt sampler returned the wrong policy.")
         trial.set_user_attr("parameters", data)
-        if spar_opt:
+        if spar_opt or history is not None:
             trial.set_user_attr(
-                "spar_opt_parameters_digest", _spar_opt_parameters_digest(data)
+                "refine_parameters_digest"
+                if history is not None
+                else "spar_opt_parameters_digest",
+                _parameters_digest(data),
             )
 
         print()
         print(
             f"[magenta]Running trial [bold]{trial_index}[/] of [bold]{trial_budget()}[/]...[/]"
         )
+        if history is not None:
+            print(f"* Refinement arm: {trial.user_attrs['refine_arm']}")
         print("* Parameters:")
-        for name, value in modifier.render_trial_parameters(trial).items():
+        for name, value in render_parameters(trial).items():
             print(f"  * {name} = [bold]{value}[/]")
         if spar_opt and cast("SparOptParameters", parameters).selected_columns == 0:
             print("[yellow]Skipping SparOpt candidate with empty support.[/]")
@@ -1118,7 +1360,30 @@ def run():
             edit_seconds = time.perf_counter() - edit_started
             print("* Evaluating...")
             evaluation_started = time.perf_counter()
-            scores = evaluator.get_scores()
+            if refine_limit is not None:
+                keyword, divergence = evaluator._scorer_entries
+                kl_score = divergence.scorer.get_score(ctx)
+                kl = float(kl_score.value)
+                if not math.isfinite(kl) or kl < 0:
+                    raise FloatingPointError("non-finite or negative KL score")
+                if kl > refine_limit:
+                    print(f"  * [bold]{divergence.name}:[/] {kl_score.rich_display}")
+                    print(
+                        f"[yellow]KL {kl:.9g} > {refine_limit}. Refusal generation skipped.[/]"
+                    )
+                    trial.set_constraint("kl", kl - refine_limit)
+                    trial.set_user_attr("refine_rejected_kl", kl)
+                    raise TrialPruned()
+                keyword_score = keyword.scorer.get_score(ctx)
+                if (
+                    not math.isfinite(keyword_score.value)
+                    or not 0 <= keyword_score.value <= 1
+                ):
+                    raise FloatingPointError("invalid refusal score")
+                scores = [(keyword.name, keyword_score), (divergence.name, kl_score)]
+                trial.set_constraint("kl", kl - refine_limit)
+            else:
+                scores = evaluator.get_scores()
             objective_values = evaluator.get_objective_values(scores)
         except FloatingPointError as error:
             if ara_mode is None and not spar_opt:
@@ -1194,7 +1459,7 @@ def run():
         if retry_interrupted:
             # A user interrupt or a stale RUNNING attempt must not consume
             # the full evaluation budget. Numeric failures do count.
-            count = _terminal_trial_count(study)
+            count = terminal_count(study)
             start_index = trial_index = count
             start_time = time.perf_counter()
             n_pending = max(0, settings.n_trials - count)
@@ -1215,18 +1480,19 @@ def run():
                 pass
 
         if retry_interrupted:
-            finished = _terminal_trial_count(study) >= settings.n_trials
+            finished = terminal_count(study) >= settings.n_trials
         elif max_trials is None:
             finished = len(study.trials) >= settings.n_trials
         else:
             finished = not remaining_fixed_slots(study.trials, trial_budget())
-        if not spar_opt or study.user_attrs.get("finished") != finished:
+        if not (spar_opt or refine) or study.user_attrs.get("finished") != finished:
             study.set_user_attr("finished", finished)
 
     if not reproduction_mode:
         sampler_seed = settings.seed
         if (
             retry_interrupted
+            and not refine
             and existing_study is not None
             and sampler_seed is not None
         ):
@@ -1235,7 +1501,21 @@ def run():
             attempts = storage.get_n_trials(storage.get_study_id_from_name("heretic"))
             sampler_seed = (sampler_seed + attempts) % (2**32)
         sampler: optuna.samplers.BaseSampler
-        if kl_limit is not None:
+        if history is not None:
+            from .ara_refine_search import RefineSampler
+            from .modifiers.ara_refine import RefineARA
+
+            refine_modifier = cast(RefineARA, modifier)
+            sampler = RefineSampler(
+                history=history,
+                n_layers=len(model.get_layers()),
+                max_neighbors=min(
+                    15,
+                    refine_modifier.good_prompt_count,
+                    refine_modifier.bad_prompt_count,
+                ),
+            )
+        elif kl_limit is not None:
             from .spar_search import BalancedSampler
 
             # Each policy maintains its own history and random seed.
@@ -1275,6 +1555,31 @@ def run():
             ensure_fixed_schedule(study, candidates)
 
         write_plugin_settings_to_config()
+        if history is not None:
+            from .ara_search import evaluation_digest
+            from .modifiers.ara_accel import FastARA
+            from .quokka_kernels import decode_profile
+
+            identities = {
+                "refine_search": _refine_search_identity(history),
+                "ara_decode_profile": decode_profile(model),
+                "ara_capture_digest": cast(FastARA, modifier).capture_prompt_digest,
+                "ara_evaluation_digest": evaluation_digest(evaluator),
+            }
+            if existing_study is not None:
+                for key, identity in identities.items():
+                    if study.user_attrs.get(key) != identity:
+                        raise ValueError(
+                            f"ARA refinement {key} changed. Use a fresh study_checkpoint_dir."
+                        )
+                if study.directions != directions:
+                    raise ValueError("ARA refinement objective directions changed.")
+                _validate_refine_trials(
+                    study, history, cast(RefineSampler, sampler), objective_names
+                )
+            else:
+                for key, identity in identities.items():
+                    study.set_user_attr(key, identity)
         if spar_opt:
             _prepare_spar_opt_study(
                 study,
@@ -1285,7 +1590,7 @@ def run():
                 kl_limit=kl_limit,
             )
         decode_identity = None
-        if ara_mode is not None:
+        if ara_mode in ("fast", "turbo"):
             from .quokka_kernels import decode_profile
 
             decode_identity = decode_profile(model)
@@ -1335,17 +1640,25 @@ def run():
             max_trials = len(finalists)
             ensure_fixed_schedule(study, [p.to_dict() for p in finalists])
             print(f"* Running full ARA evaluation for [bold]{max_trials}[/] finalists.")
-        elif not spar_opt or existing_study is None:
+        elif not (spar_opt or refine) or existing_study is None:
             study.set_user_attr("settings", settings.model_dump_json())
         if spar_opt:
             if kl_limit is None and not study.get_trials(deepcopy=False):
                 study.enqueue_trial(cast("SparOpt", modifier).initial_params)
             if _terminal_trial_count(study) < settings.n_trials:
                 study.set_user_attr("finished", False)
+        elif refine:
+            if (
+                terminal_count(study) < settings.n_trials
+                and study.user_attrs.get("finished") is not False
+            ):
+                study.set_user_attr("finished", False)
         else:
             study.set_user_attr("finished", False)
 
-        start_index = trial_index = len(study.trials)
+        start_index = trial_index = (
+            terminal_count(study) if refine else len(study.trials)
+        )
         if start_index > 0 and (not spar_opt or existing_study is not None):
             print()
             print("Resuming existing study.")
@@ -1394,6 +1707,46 @@ def run():
                             f"  Best trial {best.user_attrs['index']}: "
                             f"refusal rate {best.values[0]:.6g}, KL {best.values[1]:.6g}."
                         )
+            if refine_limit is not None:
+                from .ara_refine_search import terminal_trials as refine_terminal_trials
+
+                assert history is not None
+                completed_trials = [
+                    t
+                    for t in completed_trials
+                    if t.values is not None and t.values[1] <= refine_limit
+                ]
+                terminal = refine_terminal_trials(study)
+                print(
+                    f"* {len(completed_trials)} eligible of {len(terminal)} new trials under KL ≤ {refine_limit}."
+                )
+                for arm in [*(f"trial-{p.index}" for p in history.parents), "common"]:
+                    consumed = sum(
+                        t.user_attrs.get("refine_arm") == arm for t in terminal
+                    )
+                    eligible = [
+                        t
+                        for t in completed_trials
+                        if t.user_attrs.get("refine_arm") == arm
+                    ]
+                    print(f"* {arm}: {len(eligible)} eligible of {consumed} trials.")
+                if completed_trials:
+                    best = min(completed_trials, key=lambda t: tuple(t.values or ()))
+                    assert best.values is not None
+                    print(
+                        f"* Refinement best: trial {best.user_attrs['index']}, refusal rate {best.values[0]:.6g}, KL {best.values[1]:.6g}."
+                    )
+                    print(
+                        f"* Classic best: refusal rate {original_best.refusals:.6g}, KL {original_best.kl:.6g}. Refusal change {best.values[0] - original_best.refusals:+.6g}."
+                    )
+                elif settings.trial_index is not None:
+                    raise RuntimeError(
+                        f"No ARA refinement trial meets KL ≤ {refine_limit}. No model exported."
+                    )
+                else:
+                    print(
+                        "[yellow]No eligible ARA refinement candidates. Run more trials or exit.[/]"
+                    )
             if not completed_trials and spar_opt:
                 if settings.trial_index is not None:
                     raise RuntimeError(
@@ -1404,7 +1757,7 @@ def run():
                     if kl_limit is None
                     else "[yellow]No eligible SparOpt candidates. Run more trials or exit.[/]"
                 )
-            elif not completed_trials:
+            elif not completed_trials and not refine:
                 if (max_trials is not None or ara_mode) and any(
                     t.state == TrialState.FAIL for t in study.trials
                 ):
@@ -1421,8 +1774,16 @@ def run():
                 (
                     t
                     for t in study.best_trials
-                    if kl_limit is None
-                    or (t.values is not None and t.values[1] <= kl_limit)
+                    if (kl_limit is None and refine_limit is None)
+                    or (
+                        t.values is not None
+                        and t.values[1]
+                        <= (
+                            refine_limit
+                            if refine_limit is not None
+                            else cast(float, kl_limit)
+                        )
+                    )
                 )
                 if completed_trials
                 else [],
@@ -1440,7 +1801,7 @@ def run():
             )
 
             if (
-                kl_limit is not None
+                (kl_limit is not None or refine_limit is not None)
                 and settings.trial_index is not None
                 and settings.trial_index >= len(sorted_trials)
             ):
@@ -1456,12 +1817,10 @@ def run():
                     name = score["name"]
                     value = Text.from_markup(score["score"]["rich_display"]).plain
                     score_parts.append(f"{name}: {value}")
-                if max_trials is not None or spar_opt:
+                if max_trials is not None or spar_opt or refine:
                     score_parts.extend(
                         f"{name}: {value}"
-                        for name, value in modifier.render_trial_parameters(
-                            trial
-                        ).items()
+                        for name, value in render_parameters(trial).items()
                     )
 
                 return f"{prefix} " + ", ".join(score_parts)
@@ -1656,7 +2015,7 @@ def run():
                 )
 
             print("* Parameters:")
-            for name, value in modifier.render_trial_parameters(trial).items():
+            for name, value in render_parameters(trial).items():
                 print(f"  * {name} = [bold]{value}[/]")
 
             # In-place merges consume the adapter. Do not reload the base model
@@ -1669,6 +2028,19 @@ def run():
                 nonlocal trial_ready
                 trial_ready = False
                 ctx = Context(settings=settings, model=model)
+                if refine_limit is not None:
+                    selected = cast(FrozenTrial, trial)
+                    values = list(
+                        _refine_score_values(selected, objective_names, refine_limit)
+                    )
+                    if not reproduction_mode and (
+                        selected.state != TrialState.COMPLETE
+                        or selected.values != values
+                        or selected not in completed_trials
+                    ):
+                        raise ValueError(
+                            f"ARA refinement requires a saved eligible trial with KL ≤ {refine_limit} for export."
+                        )
                 if spar_opt:
                     if kl_limit is not None:
                         # Guard all restore paths, including shell selection and
@@ -2057,8 +2429,8 @@ def run():
                                 # because the purpose of the journal is continuing the study with
                                 # more trials, and potentially choosing a different export strategy.
                                 current_n_trials = settings.n_trials
-                                if spar_opt:
-                                    settings.n_trials = _terminal_trial_count(study)
+                                if spar_opt or refine:
+                                    settings.n_trials = terminal_count(study)
                                 else:
                                     settings.n_trials = (
                                         len(study.trials)
@@ -2082,7 +2454,7 @@ def run():
                                     )
                                 finally:
                                     settings.export_strategy = current_export_strategy
-                                    if max_trials is not None or spar_opt:
+                                    if max_trials is not None or spar_opt or refine:
                                         settings.n_trials = current_n_trials
 
                             print(f"Model uploaded to [bold]{repo_id}[/].")
