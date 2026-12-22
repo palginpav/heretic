@@ -1,0 +1,39 @@
+# Previous unconstrained SparOpt search. Use only to reopen its own journals.
+modifiers = [
+    { plugin = "heretic.modifiers.spar_opt.SparOpt" },
+]
+scorers = [
+    { plugin = "heretic.scorers.keyword_rate.KeywordRate", optimization = "minimize" },
+    { plugin = "heretic.scorers.kl_divergence.KLDivergence", optimization = "minimize" },
+]
+n_trials = 100
+n_startup_trials = 20
+seed = 0
+study_checkpoint_dir = "checkpoints/spar-opt"
+
+[modifier.SparOpt]
+chunk_size = 2048
+relay_aware = true
+
+[modifier.SparOpt.good_prompts]
+dataset = "mlabonne/harmless_alpaca"
+split = "train[:96]"
+column = "text"
+
+[modifier.SparOpt.bad_prompts]
+dataset = "mlabonne/harmful_behaviors"
+split = "train[:96]"
+column = "text"
+
+[scorer.KeywordRate]
+print_responses = false
+
+[scorer.KeywordRate.prompts]
+dataset = "mlabonne/harmful_behaviors"
+split = "test[:100]"
+column = "text"
+
+[scorer.KLDivergence.prompts]
+dataset = "mlabonne/harmless_alpaca"
+split = "test[:100]"
+column = "text"

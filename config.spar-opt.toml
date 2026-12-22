@@ -7,9 +7,11 @@ scorers = [
     { plugin = "heretic.scorers.kl_divergence.KLDivergence", optimization = "minimize" },
 ]
 n_trials = 100
-n_startup_trials = 20
+# Per policy, including one reference trial each.
+n_startup_trials = 10
+spar_opt_kl_limit = 0.1
 seed = 0
-study_checkpoint_dir = "checkpoints/spar-opt"
+study_checkpoint_dir = "checkpoints/spar-opt-balanced"
 
 [modifier.SparOpt]
 chunk_size = 2048

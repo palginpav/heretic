@@ -6,6 +6,7 @@ import os
 import sys
 import tempfile
 import unittest
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -16,7 +17,7 @@ import torch
 from optuna.storages import JournalStorage
 from optuna.storages.journal import JournalFileBackend
 from optuna.study import StudyDirection
-from optuna.trial import TrialState
+from optuna.trial import FrozenTrial, TrialState
 
 from heretic import main
 from heretic.config import InitOnlySettings, Settings
@@ -49,7 +50,9 @@ def support_digest(parameters: dict[str, Any]) -> str:
     )
 
 
-class SparOptCliTests(unittest.TestCase):
+class SparOptCliFixture(unittest.TestCase):
+    config_name = "config.spar-opt-legacy.toml"
+
     def setUp(self) -> None:
         cache_tmp = ROOT / ".cache" / "tmp"
         self.assertTrue(cache_tmp.resolve().is_relative_to(ROOT))
@@ -72,7 +75,7 @@ class SparOptCliTests(unittest.TestCase):
     def settings(self, *args: str) -> Settings:
         with (
             patch.dict(
-                os.environ, {"HERETIC_CONFIG_FILE": str(ROOT / "config.spar-opt.toml")}
+                os.environ, {"HERETIC_CONFIG_FILE": str(ROOT / self.config_name)}
             ),
             patch.object(
                 sys,
@@ -107,7 +110,7 @@ class SparOptCliTests(unittest.TestCase):
     def run_study(
         self,
         settings: Settings,
-        menu: list[str],
+        menu: list[str | FrozenTrial],
         *,
         zero_at: tuple[int, ...] = (),
         interrupt_at: int | None = None,
@@ -116,6 +119,7 @@ class SparOptCliTests(unittest.TestCase):
         eval_prompt: str = "evaluation",
         dtype: torch.dtype = torch.float16,
         bug_at: int | None = None,
+        score_for_trial: Callable[[int, Parameters], tuple[float, float]] | None = None,
     ) -> None:
         self.modifier.capture_digest = capture_digest
         self.model_instance.dtype = dtype
@@ -187,17 +191,21 @@ class SparOptCliTests(unittest.TestCase):
         def scores():
             assert current is not None
             self.evaluated.append(current)
-            refusal = (
-                float("inf") if current_trial in nonfinite_at else current.alpha / 8
+            refusal, divergence = (
+                score_for_trial(current_trial, current)
+                if score_for_trial is not None
+                else (current.alpha / 8, 8.1 - current.alpha)
             )
+            if current_trial in nonfinite_at:
+                refusal = float("inf")
             return [
                 ("KeywordRate", Score(refusal, str(refusal), str(refusal))),
                 (
                     "KLDivergence",
                     Score(
-                        8.1 - current.alpha,
-                        str(8.1 - current.alpha),
-                        str(8.1 - current.alpha),
+                        divergence,
+                        str(divergence),
+                        str(divergence),
                     ),
                 ),
             ]
@@ -245,10 +253,12 @@ class SparOptCliTests(unittest.TestCase):
         self.set_seed = set_seed
         self.assertEqual(menu, [])
 
+
+class SparOptCliTests(SparOptCliFixture):
     def test_preset_settings_and_checkpoint_isolation(self) -> None:
         with (
             patch.dict(
-                os.environ, {"HERETIC_CONFIG_FILE": str(ROOT / "config.spar-opt.toml")}
+                os.environ, {"HERETIC_CONFIG_FILE": str(ROOT / self.config_name)}
             ),
             patch.object(sys, "argv", ["heretic", "--model", self.model]),
         ):

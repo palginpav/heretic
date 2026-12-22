@@ -23,7 +23,7 @@ These modes have separate checkpoints and activate --fast on local Quokka
 with batch size 32. Use --batch-size 0 to tune for a 100-prompt evaluation.
 --spar uses Sparbliteration with up to six fixed candidates and separate checkpoints.
 It can be combined with --fast, but not with either benchmark.
---spar-opt optimizes sparse edits using 100 Optuna trials with separate checkpoints.
+--spar-opt runs two independent 50-trial Optuna searches with KL <= 0.1.
 It can be combined with --fast and is exclusive with --spar, ARA and benchmarks.
 --fast enables local Quokka Volta decode kernels, defaults to batch size 8
 and a fixed closing thinking tag (skipping automatic response-prefix discovery).
@@ -135,6 +135,10 @@ if (( spar_opt )); then
     [[ $profile != benchmark && $profile != benchmark-long ]] || fail "--spar-opt cannot be combined with a benchmark"
     [[ -f $root/config.spar-opt.toml ]] || fail "Missing $root/config.spar-opt.toml"
     project_env+=("HERETIC_CONFIG_FILE=$root/config.spar-opt.toml" "HERETIC_SPAR_OPT_MODE=1")
+elif (( ! spar )) && [[ -z $ara ]] &&
+    [[ ${HERETIC_CONFIG_FILE:-} == config.spar-opt-legacy.toml || ${HERETIC_CONFIG_FILE:-} == "$root/config.spar-opt-legacy.toml" ]]; then
+    # Forward the old preset explicitly if the stand adapter filters the environment.
+    project_env+=("HERETIC_CONFIG_FILE=$root/config.spar-opt-legacy.toml")
 fi
 # Resolve existing local directories from the caller's working directory.
 if [[ -d $model ]]; then

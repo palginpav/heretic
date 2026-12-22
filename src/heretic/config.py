@@ -418,6 +418,16 @@ class Settings(BaseSettings):
         description="Number of trials to run during optimization.",
     )
 
+    spar_opt_kl_limit: float | None = Field(
+        default=None,
+        ge=0.0,
+        allow_inf_nan=False,
+        description=(
+            "Run two independent SparOpt searches and require KL divergence at or "
+            "below this limit. Unset for legacy SparOpt journals."
+        ),
+    )
+
     n_startup_trials: NonNegativeInt = Field(
         default=30,
         description="Number of trials that use random sampling for the purpose of exploration.",

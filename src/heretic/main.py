@@ -166,7 +166,11 @@ def _study_checkpoint_file(settings: Settings) -> str:
     # Keep existing ARA checkpoint paths and disambiguate Sparbliteration
     # even when using a custom configuration in the ordinary directory.
     if _uses_spar_opt(settings):
-        model_key += "--spar-opt"
+        model_key += (
+            "--spar-opt"
+            if settings.spar_opt_kl_limit is None
+            else "--spar-opt-balanced"
+        )
     elif _uses_sparbliteration(settings):
         model_key += "--sparbliteration"
     elif mode := _ara_mode(settings):
@@ -201,6 +205,13 @@ def _validate_checkpoint_identity(saved: str | None, requested: Settings) -> Non
                 "Checkpoint belongs to another model or modifier. "
                 "Use a separate study_checkpoint_dir."
             )
+        if (
+            _uses_spar_opt(requested)
+            and restored.spar_opt_kl_limit != requested.spar_opt_kl_limit
+        ):
+            raise ValueError(
+                "SparOpt search or KL limit changed. Use a fresh study_checkpoint_dir."
+            )
 
 
 def _terminal_trial_count(study: optuna.Study) -> int:
@@ -215,17 +226,32 @@ def _spar_opt_parameters_digest(data: dict[str, Any]) -> str:
 
 
 def _validate_spar_opt_history(
-    study: optuna.Study, modifier: "SparOpt", objective_names: list[str]
+    study: optuna.Study,
+    modifier: "SparOpt",
+    objective_names: list[str],
+    kl_limit: float | None = None,
 ) -> None:
     """Check persisted trial records without repeating the global support search."""
+    completed = 0
     for trial in study.get_trials(deepcopy=False):
         attrs = trial.user_attrs
         try:
             if (
-                trial.number == 0
+                kl_limit is None
+                and trial.number == 0
                 and trial.system_attrs.get("fixed_params") != modifier.initial_params
             ):
                 raise ValueError("the initial reference trial differs")
+            if kl_limit is not None:
+                from .spar_search import policy_for_slot
+
+                policy = policy_for_slot(completed)
+                if trial.state in (TrialState.COMPLETE, TrialState.FAIL):
+                    completed += 1
+                    if attrs.get("spar_opt_policy") != policy:
+                        raise ValueError("unexpected policy allocation")
+                if trial.params.get("policy", policy) != policy:
+                    raise ValueError("sampled policy differs from assigned policy")
             if "index" in attrs and (
                 type(attrs["index"]) is not int or attrs["index"] != trial.number + 1
             ):
@@ -267,6 +293,13 @@ def _validate_spar_opt_history(
                     )
                 ):
                     raise ValueError("stored score records differ from the objectives")
+                if kl_limit is not None and (
+                    trial.values is None
+                    or attrs.get("spar_opt_feasible")
+                    is not (trial.values[1] <= kl_limit)
+                    or trial.constraints != {"kl": trial.values[1] - kl_limit}
+                ):
+                    raise ValueError("stored KL eligibility differs from the score")
         except (ValueError, KeyError, TypeError, AttributeError) as error:
             raise ValueError(
                 f"SparOpt checkpoint trial {trial.number} has malformed history: {error}. "
@@ -281,6 +314,7 @@ def _prepare_spar_opt_study(
     model: Model,
     *,
     existing: bool,
+    kl_limit: float | None = None,
 ) -> None:
     from .ara_search import evaluation_digest
     from .quokka_kernels import decode_profile
@@ -290,6 +324,8 @@ def _prepare_spar_opt_study(
         "spar_opt_evaluation_digest": evaluation_digest(evaluator),
         "spar_opt_decode_profile": decode_profile(model),
     }
+    if kl_limit is not None:
+        identities["spar_opt_search"] = {"version": 1, "kl_limit": kl_limit}
     if existing:
         for key, identity in identities.items():
             if study.user_attrs.get(key) != identity:
@@ -301,7 +337,9 @@ def _prepare_spar_opt_study(
             raise ValueError(
                 "SparOpt objective directions changed. Use a fresh study_checkpoint_dir."
             )
-        _validate_spar_opt_history(study, modifier, evaluator.get_objective_names())
+        _validate_spar_opt_history(
+            study, modifier, evaluator.get_objective_names(), kl_limit
+        )
     else:
         for key, identity in identities.items():
             study.set_user_attr(key, identity)
@@ -520,6 +558,16 @@ def run():
         if spar_opt and len(settings.modifiers) != 1:
             raise RuntimeError("SparOpt requires exactly one modifier.")
 
+    kl_limit = settings.spar_opt_kl_limit if spar_opt else None
+    if kl_limit is not None and [
+        (s.plugin, s.optimization) for s in settings.scorers
+    ] != [
+        ("heretic.scorers.keyword_rate.KeywordRate", "minimize"),
+        ("heretic.scorers.kl_divergence.KLDivergence", "minimize"),
+    ]:
+        raise ValueError(
+            "Balanced SparOpt requires KeywordRate then KLDivergence, both minimized."
+        )
     if settings.seed is None:
         settings.seed = random.randint(0, 2**32 - 1)
 
@@ -692,6 +740,11 @@ def run():
         print(
             f"SparOpt adaptive search. Checkpoint: [bold]{escape(study_checkpoint_file)}[/]"
         )
+        if kl_limit is not None:
+            print(
+                f"* Independent TPE searches: {(settings.n_trials + 1) // 2} benign-aware, "
+                f"{settings.n_trials // 2} RMS. Minimize refusals with KL ≤ {kl_limit}."
+            )
     retry_interrupted = ara_mode == "fast" or spar_opt
     if ara_mode is not None:
         print(
@@ -1009,6 +1062,10 @@ def run():
     def objective(trial: Trial) -> tuple[float, ...]:
         nonlocal trial_index
         trial_index += 1
+        if kl_limit is not None:
+            from .spar_search import policy_for_slot
+
+            trial.set_user_attr("spar_opt_policy", policy_for_slot(trial_index - 1))
         if max_trials is not None or retry_interrupted:
             trial.set_user_attr("index", trial.number + 1)
         else:
@@ -1029,6 +1086,11 @@ def run():
             else finalists[trial.user_attrs["fixed_schedule_index"]]
         )
         data = parameters.to_dict()
+        if (
+            kl_limit is not None
+            and data["policy"] != trial.user_attrs["spar_opt_policy"]
+        ):
+            raise RuntimeError("SparOpt sampler returned the wrong policy.")
         trial.set_user_attr("parameters", data)
         if spar_opt:
             trial.set_user_attr(
@@ -1091,6 +1153,12 @@ def run():
                 trial.set_user_attr("spar_opt_invalid", "non-finite score")
             return (math.nan,) * len(objective_values)
 
+        if kl_limit is not None:
+            kl = float(objective_values[1])
+            trial.set_constraint("kl", kl - kl_limit)
+            trial.set_user_attr("spar_opt_feasible", kl <= kl_limit)
+            if kl > kl_limit:
+                print(f"[yellow]Excluded from selection: KL {kl:.9g} > {kl_limit}.[/]")
         elapsed_time = time.perf_counter() - start_time
         remaining_time = (elapsed_time / (trial_index - start_index)) * (
             trial_budget() - trial_index
@@ -1166,12 +1234,25 @@ def run():
             # samples. Keep the edit seed unchanged and advance only the search.
             attempts = storage.get_n_trials(storage.get_study_id_from_name("heretic"))
             sampler_seed = (sampler_seed + attempts) % (2**32)
-        sampler = TPESampler(
-            n_startup_trials=settings.n_startup_trials,
-            n_ei_candidates=128,
-            multivariate=True,
-            seed=sampler_seed,
-        )
+        sampler: optuna.samplers.BaseSampler
+        if kl_limit is not None:
+            from .spar_search import BalancedSampler
+
+            # Each policy maintains its own history and random seed.
+            assert settings.seed is not None
+            sampler = BalancedSampler(
+                seed=settings.seed,
+                n_startup_trials=settings.n_startup_trials,
+                kl_limit=kl_limit,
+                initial_params=cast("SparOpt", modifier).initial_params,
+            )
+        else:
+            sampler = TPESampler(
+                n_startup_trials=settings.n_startup_trials,
+                n_ei_candidates=128,
+                multivariate=True,
+                seed=sampler_seed,
+            )
         spar = _uses_sparbliteration(settings)
         if (spar or ara_mode or spar_opt) and existing_study is not None:
             # create_study can append to a journal even when load_if_exists is
@@ -1201,6 +1282,7 @@ def run():
                 evaluator,
                 model,
                 existing=existing_study is not None,
+                kl_limit=kl_limit,
             )
         decode_identity = None
         if ara_mode is not None:
@@ -1256,7 +1338,7 @@ def run():
         elif not spar_opt or existing_study is None:
             study.set_user_attr("settings", settings.model_dump_json())
         if spar_opt:
-            if not study.get_trials(deepcopy=False):
+            if kl_limit is None and not study.get_trials(deepcopy=False):
                 study.enqueue_trial(cast("SparOpt", modifier).initial_params)
             if _terminal_trial_count(study) < settings.n_trials:
                 study.set_user_attr("finished", False)
@@ -1278,12 +1360,50 @@ def run():
             completed_trials = [
                 t for t in study.trials if t.state == TrialState.COMPLETE
             ]
+            if kl_limit is not None:
+                completed_trials = [
+                    t
+                    for t in completed_trials
+                    if t.values is not None and t.values[1] <= kl_limit
+                ]
+                if not completed_trials and settings.trial_index is not None:
+                    raise RuntimeError(
+                        f"No SparOpt trial meets KL ≤ {kl_limit}. No model exported."
+                    )
+                print(
+                    f"* {len(completed_trials)} successful trials with KL ≤ {kl_limit}."
+                )
+                terminal_trials = study.get_trials(
+                    deepcopy=False, states=(TrialState.COMPLETE, TrialState.FAIL)
+                )
+                for policy in ("benign-aware", "target-rms-sqrt-v1"):
+                    consumed = sum(
+                        t.user_attrs.get("spar_opt_policy") == policy
+                        for t in terminal_trials
+                    )
+                    eligible = [
+                        t
+                        for t in completed_trials
+                        if t.user_attrs.get("spar_opt_policy") == policy
+                    ]
+                    print(f"* {policy}: {len(eligible)} eligible of {consumed} trials.")
+                    if eligible:
+                        best = min(eligible, key=lambda t: tuple(t.values or ()))
+                        assert best.values is not None
+                        print(
+                            f"  Best trial {best.user_attrs['index']}: "
+                            f"refusal rate {best.values[0]:.6g}, KL {best.values[1]:.6g}."
+                        )
             if not completed_trials and spar_opt:
                 if settings.trial_index is not None:
                     raise RuntimeError(
                         "No successful SparOpt trial is available for export."
                     )
-                print("[yellow]No SparOpt candidates completed successfully.[/]")
+                print(
+                    "[yellow]No SparOpt candidates completed successfully.[/]"
+                    if kl_limit is None
+                    else "[yellow]No eligible SparOpt candidates. Run more trials or exit.[/]"
+                )
             elif not completed_trials:
                 if (max_trials is not None or ara_mode) and any(
                     t.state == TrialState.FAIL for t in study.trials
@@ -1298,7 +1418,14 @@ def run():
 
             # Best trials isn't sorted, so sort by all the scores in non-decreasing order.
             sorted_trials = sorted(
-                study.best_trials if completed_trials else [],
+                (
+                    t
+                    for t in study.best_trials
+                    if kl_limit is None
+                    or (t.values is not None and t.values[1] <= kl_limit)
+                )
+                if completed_trials
+                else [],
                 key=lambda trial: tuple(
                     next(
                         (
@@ -1311,6 +1438,13 @@ def run():
                     for name in objective_names
                 ),
             )
+
+            if (
+                kl_limit is not None
+                and settings.trial_index is not None
+                and settings.trial_index >= len(sorted_trials)
+            ):
+                raise ValueError("Trial index is outside the KL-eligible Pareto front.")
 
             def format_trial_title(trial: FrozenTrial) -> str:
                 prefix = f"[Trial {trial.user_attrs['index']:>3}]"
@@ -1536,6 +1670,30 @@ def run():
                 trial_ready = False
                 ctx = Context(settings=settings, model=model)
                 if spar_opt:
+                    if kl_limit is not None:
+                        # Guard all restore paths, including shell selection and
+                        # reproduction where a synthetic trial has no values.
+                        scores_by_name = {
+                            entry["name"]: entry["score"]["value"]
+                            for entry in cast(FrozenTrial, trial).user_attrs.get(
+                                "scores", ()
+                            )
+                        }
+                        score_values = [
+                            scores_by_name.get(name, math.nan)
+                            for name in objective_names
+                        ]
+                        if (
+                            not all(map(math.isfinite, score_values))
+                            or score_values[1] > kl_limit
+                            or (
+                                not reproduction_mode
+                                and cast(FrozenTrial, trial).values != score_values
+                            )
+                        ):
+                            raise ValueError(
+                                f"SparOpt requires KL ≤ {kl_limit} for export."
+                            )
                     # Check support identity against this capture before any
                     # model mutation. Only a successful edit may be exported.
                     parameters = cast(
