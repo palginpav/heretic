@@ -428,6 +428,26 @@ class Settings(BaseSettings):
         ),
     )
 
+    ara_refine_source: str | None = Field(
+        default=None,
+        description="Completed classic ARA journal to read for refinement (defaults to the original checkpoint).",
+        exclude=True,
+    )
+
+    ara_refine_parents: tuple[PositiveInt, PositiveInt, PositiveInt] = Field(
+        default=(50, 81, 100),
+        description="Three distinct feasible classic ARA parent trial display IDs.",
+    )
+
+    @field_validator("ara_refine_parents")
+    @classmethod
+    def validate_ara_refine_parents(
+        cls, value: tuple[int, int, int]
+    ) -> tuple[int, int, int]:
+        if len(set(value)) != 3:
+            raise ValueError("parent trial IDs must be distinct")
+        return value
+
     n_startup_trials: NonNegativeInt = Field(
         default=30,
         description="Number of trials that use random sampling for the purpose of exploration.",
