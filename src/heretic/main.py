@@ -45,7 +45,7 @@ import random
 import re
 import time
 import warnings
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from importlib.metadata import version
 from os.path import commonprefix
 from pathlib import Path
@@ -1017,6 +1017,12 @@ def run():
             trial.set_user_attr("fixed_schedule_index", next(fixed_slots))
 
         ctx = Context(settings=settings, model=model)
+        # A previous full export may have consumed the model. Some modifiers
+        # consult its layers while proposing the next trial.
+        restored_for_suggestion = model.needs_reload is True
+        if restored_for_suggestion:
+            print("* Resetting model...")
+            modifier.reset_model(ctx)
         parameters = (
             modifier.suggest_parameters(ctx, trial)
             if finalists is None
@@ -1040,8 +1046,9 @@ def run():
             print("[yellow]Skipping SparOpt candidate with empty support.[/]")
             trial.set_user_attr("spar_opt_invalid", "empty support")
             return (math.nan,) * len(directions)
-        print("* Resetting model...")
-        modifier.reset_model(ctx)
+        if not restored_for_suggestion:
+            print("* Resetting model...")
+            modifier.reset_model(ctx)
         print(f"* Modifying model using {modifier_name}...")
         edit_started = time.perf_counter()
         try:
@@ -1264,6 +1271,7 @@ def run():
         optimize_pending_trials()
 
     trial_loop_active = True
+    restore_selection: Callable[[], None] | None = None
 
     while trial_loop_active:
         if not reproduction_mode:
@@ -1449,11 +1457,19 @@ def run():
                     study.set_user_attr("settings", settings.model_dump_json())
                     study.set_user_attr("finished", False)
 
+                    restore_selection = None
                     optimize_pending_trials()
 
                     break
 
                 if settings.enable_shell and trial == "shell":
+                    if model.needs_reload is True:
+                        if restore_selection is not None:
+                            restore_selection()
+                        else:
+                            modifier.reset_model(
+                                Context(settings=settings, model=model)
+                            )
                     print()
                     print(
                         "[bold blue]This is an IPython shell running inside this Heretic session.[/]"
@@ -1509,10 +1525,15 @@ def run():
             for name, value in modifier.render_trial_parameters(trial).items():
                 print(f"  * {name} = [bold]{value}[/]")
 
-            # Per https://github.com/huggingface/peft/issues/868#issuecomment-1820642893
-            # once a LoRA is merged it's expected to be empty. Provide a utility function
-            # to restore the previous LoRA-ified state.
-            def reset_trial_model():
+            # In-place merges consume the adapter. Do not reload the base model
+            # just to display a menu or exit after an export.
+            trial_ready = False
+
+            # Bind the selected trial now. The next menu choice (e.g. "shell")
+            # replaces the outer trial variable before a deferred restoration.
+            def reset_trial_model(trial: FrozenTrial | Trial = trial) -> None:
+                nonlocal trial_ready
+                trial_ready = False
                 ctx = Context(settings=settings, model=model)
                 if spar_opt:
                     # Check support identity against this capture before any
@@ -1520,7 +1541,7 @@ def run():
                     parameters = cast(
                         "SparOptParameters",
                         modifier.parameters_class.from_dict(
-                            trial.user_attrs["parameters"]  # ty: ignore[unresolved-attribute]
+                            trial.user_attrs["parameters"]
                         ),
                     )
                     if parameters.selected_columns == 0 or (
@@ -1536,11 +1557,17 @@ def run():
                 print(f"* Modifying model using {modifier_name}...")
                 if not spar_opt:
                     parameters = modifier.parameters_class.from_dict(
-                        trial.user_attrs["parameters"]  # ty: ignore[unresolved-attribute]
+                        trial.user_attrs["parameters"]
                     )
                 modifier.modify_model(ctx, parameters)
+                trial_ready = True
+
+            def ensure_trial_model():
+                if not trial_ready:
+                    reset_trial_model()
 
             reset_trial_model()
+            restore_selection = reset_trial_model
 
             action_loop_active = True
 
@@ -1610,6 +1637,7 @@ def run():
                             if strategy is None:
                                 continue
 
+                            ensure_trial_model()
                             if strategy == ExportStrategy.ADAPTER:
                                 print("Saving LoRA adapter...")
                                 model.model.save_pretrained(
@@ -1618,13 +1646,14 @@ def run():
                                 )
                             else:
                                 print("Saving merged model...")
-                                merged_model = model.get_merged_model()
-                                merged_model.save_pretrained(
-                                    save_directory,
-                                    max_shard_size=settings.max_shard_size,
-                                )
-                                del merged_model
-                                empty_cache()
+                                try:
+                                    model.get_merged_model().save_pretrained(
+                                        save_directory,
+                                        max_shard_size=settings.max_shard_size,
+                                    )
+                                finally:
+                                    trial_ready = not model.needs_reload
+                                    empty_cache()
                                 model.tokenizer.save_pretrained(save_directory)
                                 if model.processor is not None:
                                     model.processor.save_pretrained(save_directory)
@@ -1655,9 +1684,6 @@ def run():
                                         print(
                                             f"[bold]{filename}:[/] [red]File not found[/]"
                                         )
-
-                            if strategy != ExportStrategy.ADAPTER:
-                                reset_trial_model()
 
                         case "upload":
                             # We don't use huggingface_hub.login() because that stores the token on disk,
@@ -1778,6 +1804,7 @@ def run():
                             else:
                                 reproducibility_information = "none"
 
+                            ensure_trial_model()
                             if strategy == ExportStrategy.ADAPTER:
                                 print("Uploading LoRA adapter...")
                                 model.model.push_to_hub(
@@ -1788,15 +1815,16 @@ def run():
                                 )
                             else:
                                 print("Uploading merged model...")
-                                merged_model = model.get_merged_model()
-                                merged_model.push_to_hub(
-                                    repo_id,  # ty: ignore[invalid-argument-type]
-                                    private=private,
-                                    max_shard_size=settings.max_shard_size,
-                                    token=token,
-                                )
-                                del merged_model
-                                empty_cache()
+                                try:
+                                    model.get_merged_model().push_to_hub(
+                                        repo_id,  # ty: ignore[invalid-argument-type]
+                                        private=private,
+                                        max_shard_size=settings.max_shard_size,
+                                        token=token,
+                                    )
+                                finally:
+                                    trial_ready = not model.needs_reload
+                                    empty_cache()
                                 model.tokenizer.push_to_hub(
                                     repo_id,
                                     private=private,
@@ -1952,9 +1980,6 @@ def run():
                                             f"[bold]{filename}:[/] [red]File not found[/]"
                                         )
 
-                            if strategy != ExportStrategy.ADAPTER:
-                                reset_trial_model()
-
                         case "chat":
                             print()
                             print(
@@ -1973,6 +1998,7 @@ def run():
                                     ).unsafe_ask()
                                     if not message:
                                         break
+                                    ensure_trial_model()
                                     chat.append({"role": "user", "content": message})
 
                                     print("[bold]Assistant:[/] ", end="")
@@ -2014,6 +2040,7 @@ def run():
                                 continue
                             benchmark_original_model = scope == "Benchmark both models"
 
+                            ensure_trial_model()
                             hflm = HFLM(
                                 pretrained=model.model,
                                 tokenizer=model.tokenizer,  # ty:ignore[invalid-argument-type]
@@ -2086,6 +2113,9 @@ def run():
                                         first_benchmark = False
                             except KeyboardInterrupt:
                                 pass
+                            finally:
+                                # HFLM holds a reference to the full PEFT model.
+                                del hflm
 
                             # The benchmark run might have been cancelled by the user
                             # before any benchmark was completed, so we only print results

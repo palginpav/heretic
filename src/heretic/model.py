@@ -456,12 +456,14 @@ class Model:
         else:
             # Non-quantized model - can merge directly
             print("* Merging LoRA adapters into base model...")
-            with work_status("Merging LoRA adapters"):
-                merged_model = self.model.merge_and_unload()
-            # merge_and_unload() modifies self.model in-place, destroying LoRA adapters.
-            # Mark for full reload if user switches trials later.
+            # The merge mutates the PEFT wrapper, even on a partial failure.
+            # Transfer ownership to the exporter until it has written the weights.
             self.needs_reload = True
-            return merged_model
+            try:
+                with work_status("Merging LoRA adapters"):
+                    return self.model.merge_and_unload()
+            finally:
+                self.model = None
 
     def reset_model(self) -> bool:
         """
