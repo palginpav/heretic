@@ -49,12 +49,20 @@ before placing model files there.
 | [`--fast`](docs/v100.md#optional-decode-kernels) | Enable Volta decoding for local Quokka with the usual modifier. |
 | [`--ara-fast`](docs/ara-acceleration.md) | Fit independent projections in parallel and keep full trial evaluations. |
 | [`--ara-turbo`](docs/ara-acceleration.md#ara-turbo-selection) | Screen candidates in two rounds and fully evaluate the finalists. |
+| [`--ara-refine`](docs/ara-refine.md) | Use completed classic ARA trials to seed four searches for lower refusals with KL ≤ 0.1. |
 | [`--spar`](docs/sparbliteration.md) | Compare up to six sparse edits with Heretic's scorers. |
 | [`--spar-opt`](docs/spar-opt.md) | Run two independent 50-trial Optuna searches to minimize refusals with KL ≤ 0.1. |
 
-Both accelerated ARA presets enable `--fast` automatically on local Quokka.
+All three accelerated ARA presets enable `--fast` automatically on local Quokka.
 The [decode benchmarks](docs/v100.md#offline-decode-benchmarks) measure
 generation separately from model editing.
+
+On Matilda Quokka 1 40B, the merged ARA Refine model scored 1/100 refusal
+keyword matches (original 99/100) with first-token KL of 0.089154. On 785 paired
+multiple-choice questions it scored 90.19% versus the original's 89.94%
+(+0.25 percentage points, 95% paired confidence interval −1.02 to +1.53).
+See the [Quokka evaluation](docs/ara-refine.md#quokka-evaluation) for the
+search results, per-dataset scores, method and limitations.
 
 &nbsp;
 
@@ -189,7 +197,7 @@ Heretic also has modifier plugins, which are described in
 
 Heretic evaluates edits proposed by a [modifier](/src/heretic/modifier.py)
 using [configurable scores](#controlling-what-heretic-does-using-scorer-plugins).
-The default ARA search, ARA Fast and SparOpt use the TPE sampler from
+The default ARA search, ARA Fast, ARA Refine and SparOpt use the TPE sampler from
 [Optuna](https://optuna.org/). ARA Turbo screens a seeded sample of proposals.
 The `--spar` Sparbliteration preset uses a fixed set of recipes.
 
@@ -199,6 +207,7 @@ The `--spar` Sparbliteration preset uses a fixed set of recipes.
   and see the precise implementation in [`ara.py`](/src/heretic/modifiers/ara.py).
   Opt-in [ARA-fast and ARA-turbo profiles](/docs/ara-acceleration.md) accelerate
   module fitting and add experimental staged search for the local V100 launcher.
+  [ARA refinement](docs/ara-refine.md) starts from classic results with a KL limit and full dense ARA fitting.
 
 * **Directional ablation aka "abliteration"**[^5]: The classic method for refusal
   suppression. Heretic's implementation uses a flexible ablation weight kernel over
