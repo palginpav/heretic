@@ -154,18 +154,31 @@ class NemoModelTests(unittest.TestCase):
         self.model.close()
         self.runtime.close.assert_called_once()
 
-    def test_invalid_capture_and_nonfinite_edit_fail_closed(self):
+    def test_invalid_capture_fails_closed(self):
         self.runtime.request.side_effect = None
         self.runtime.request.return_value = ("", None, {})
         with self.assertRaisesRegex(ValueError, "capture targets"):
             self.model.get_module_io(self.prompts)
+
+    def test_nonfinite_edit_blocks_runtime_and_export(self):
         self.model.apply_lora(1)
-        module = self.model.get_layer_modules(0)["attn.o_proj"][0]
+        first = self.model.get_layer_modules(0)["attn.o_proj"][0]
+        last = self.model.get_layer_modules(1)["attn.o_proj"][0]
         with torch.no_grad():
-            module.get_parameter("lora_B.default.weight").fill_(float("nan"))
-        with self.assertRaisesRegex(ValueError, "Nonfinite"):
-            self.model.get_logits(self.prompts)
+            first.get_parameter("lora_A.default.weight").fill_(1)
+            first.get_parameter("lora_B.default.weight").fill_(1)
+            last.get_parameter("lora_A.default.weight").fill_(1)
+            # A finite FP32 merge can overflow during FP16 conversion.
+            for value in (float("nan"), float("inf"), 1e5):
+                with self.subTest(value=value):
+                    last.get_parameter("lora_B.default.weight").fill_(value)
+                    with self.assertRaisesRegex(FloatingPointError, r"b\.weight"):
+                        self.model.get_logits(self.prompts)
+                    with self.assertRaisesRegex(FloatingPointError, r"b\.weight"):
+                        self.model.export_native(Path("export"))
         self.runtime.replace.assert_not_called()
+        self.runtime.request.assert_not_called()
+        self.weights.export.assert_not_called()
 
     def test_classic_ara(self):
         self.check_solver(ARA, ARASettings)

@@ -138,7 +138,9 @@ class NemoModel(Model):
             # Round once to native storage precision before 1CatRT's FP16 conversion.
             effective = merged.cpu().bfloat16().half().contiguous()
             if not torch.isfinite(effective).all():
-                raise ValueError(f"Nonfinite merged NemoChonk weights for {name}")
+                raise FloatingPointError(
+                    f"Nonfinite merged NemoChonk weights for {name}"
+                )
             edits[name] = effective
         return edits
 

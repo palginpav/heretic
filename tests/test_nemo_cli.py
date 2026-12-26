@@ -13,6 +13,8 @@ import optuna
 import torch
 from optuna.storages import JournalStorage
 from optuna.storages.journal import JournalFileBackend
+from optuna.trial import TrialState
+from peft.tuners.lora.layer import Linear
 from test_ara_history import row
 
 from heretic import main
@@ -160,7 +162,7 @@ class NemoCliTests(unittest.TestCase):
             save_native(model, self.settings())
             model.export_native.assert_called_once_with(self.work / "export")
 
-    def invoke(self, *, refine=False, args=()):
+    def invoke(self, *, refine=False, args=(), replace=None):
         config = self.work / "run.toml"
         plugin = f'modifiers = [{{ plugin = "{REFINE}" }}]' if refine else ""
         modifier = "RefineARA" if refine else "ARA"
@@ -186,7 +188,8 @@ prompts = {{dataset = "{self.work / "good"}"}}
         weights = Mock()
         weights.blocks = [{"attn.o_proj": ["a.weight"]}, {"attn.o_proj": ["b.weight"]}]
         weights.load.return_value = torch.tensor([[1, 2], [3, 4]]).half()
-        runtime = Mock()
+        runtime = self.runtime = Mock()
+        runtime.replace.side_effect = replace
 
         def request(prompt, prefix, mode, max_tokens=1):
             self.assertEqual(prefix, "[THINK][/THINK]")
@@ -234,6 +237,63 @@ prompts = {{dataset = "{self.work / "good"}"}}
                 if weights.load.called:
                     runtime.close.assert_called_once()
         return path, weights
+
+    def test_nonfinite_merge_fails_only_one_trial(self):
+        exit_args = ["--model-action", "exit"]
+        classic, _ = self.invoke(args=exit_args)
+        original = Linear.get_delta_weight
+        for refine in (True, False):
+            with self.subTest(refine=refine):
+                injected = False
+
+                def invalid_first_delta(module, adapter):
+                    nonlocal injected
+                    delta = original(module, adapter)
+                    if not injected:
+                        injected = True
+                        delta.fill_(float("nan"))
+                    return delta
+
+                args = [*exit_args, "--n-trials", "2"]
+                if refine:
+                    args.extend(["--ara-refine-source", str(classic)])
+                else:
+                    # Run a fresh classic study alongside the refinement source.
+                    args.extend(["--study-checkpoint-dir", str(self.work / "classic")])
+                with patch.object(Linear, "get_delta_weight", invalid_first_delta):
+                    path, weights = self.invoke(refine=refine, args=args)
+                study = optuna.load_study(
+                    study_name="heretic",
+                    storage=JournalStorage(JournalFileBackend(str(path))),
+                )
+                failed, valid = study.trials
+                self.assertEqual(failed.state, TrialState.FAIL)
+                self.assertRegex(
+                    failed.user_attrs["ara_invalid"], r"Nonfinite .*\.weight"
+                )
+                self.assertIsNone(failed.values)
+                self.assertNotIn("scores", failed.user_attrs)
+                self.assertEqual(valid.state, TrialState.COMPLETE)
+                self.assertIn("scores", valid.user_attrs)
+                self.assertTrue(study.user_attrs["finished"])
+                edits = [
+                    call.args[0]
+                    for call in self.runtime.replace.call_args_list
+                    if call.args[0]
+                ]
+                self.assertEqual(len(edits), 1)
+                self.assertTrue(
+                    all(torch.isfinite(value).all() for value in edits[0].values())
+                )
+                weights.export.assert_not_called()
+
+    def test_backend_failure_aborts_search(self):
+        def fail_on_edit(edits):
+            if edits:
+                raise ValueError("Invalid 1CatRT edit")
+
+        with self.assertRaisesRegex(ValueError, "Invalid 1CatRT edit"):
+            self.invoke(args=["--model-action", "exit"], replace=fail_on_edit)
 
     def test_classic_refine_exit_resume_and_export(self):
         classic, weights = self.invoke(args=["--model-action", "exit"])

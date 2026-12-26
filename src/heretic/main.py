@@ -1436,7 +1436,7 @@ def _run(resources: ExitStack) -> None:
                 scores = evaluator.get_scores()
             objective_values = evaluator.get_objective_values(scores)
         except FloatingPointError as error:
-            if ara_mode is None and not spar_opt:
+            if ara_mode is None and not spar_opt and not nemo:
                 raise
             kind = "SparOpt" if spar_opt else "ARA"
             print(
