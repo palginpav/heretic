@@ -11,12 +11,15 @@ heretic="$root/.venv/bin/heretic"
 usage() {
     cat <<'HELP'
 Usage:
-  ./run.sh [--dry-run] [--ara-fast|--ara-turbo|--ara-refine|--spar|--spar-opt] [--fast|--benchmark|--benchmark-long] MODEL [HERETIC_OPTIONS...]
+  ./run.sh [--dry-run] [--nemo] [--ara-fast|--ara-turbo|--ara-refine|--spar|--spar-opt] [--fast|--benchmark|--benchmark-long] MODEL [HERETIC_OPTIONS...]
   ./run.sh [--dry-run] [--ara-fast|--ara-turbo|--ara-refine|--spar|--spar-opt] [--fast|--benchmark|--benchmark-long] --target MODEL [HERETIC_OPTIONS...]
   ./run.sh --help
 
 MODEL is a local model directory or a Hugging Face model ID.
 All model invocations use run-on-v100. --dry-run prints the command only.
+--nemo uses native 1CatRT on four V100s for local NemoChonk with classic ARA
+or --ara-refine. The canonical models/NemoChonk-Nano-95B-A7B-Preview
+directory selects this mode automatically. See docs/nemochonk.md.
 --ara-fast uses parallel, cached ARA with the full evaluation budget.
 --ara-turbo screens candidates in two rounds before full evaluation of finalists.
 --ara-refine uses classic ARA history for 100 new trials with KL <= 0.1.
@@ -48,6 +51,7 @@ model=
 args=()
 show_help=0
 dry_run=0
+nemo=0
 spar=0
 spar_opt=0
 ara=
@@ -55,6 +59,7 @@ profile=
 while (( $# )); do
     case $1 in
         --dry-run) dry_run=1; shift; continue ;;
+        --nemo) nemo=1; shift; continue ;;
         --spar) spar=1; shift; continue ;;
         --spar-opt) spar_opt=1; shift; continue ;;
         --ara-fast|--ara-turbo|--ara-refine)
@@ -92,6 +97,7 @@ unset HERETIC_QUOKKA_MODE
 unset HERETIC_SPAR_MODE
 unset HERETIC_SPAR_OPT_MODE
 unset HERETIC_ARA_MODE
+unset HERETIC_NEMO
 # Explicit assignments inside the adapter survive sudo's environment filtering.
 project_env=(
     "PATH=$root/.venv/bin:/usr/bin:$PATH"
@@ -119,7 +125,36 @@ if (( show_help )); then
 fi
 
 [[ -n $model ]] || fail "Missing model target. See ./run.sh --help."
-if [[ -n $ara ]]; then
+# Resolve existing local directories from the caller's working directory.
+if [[ -d $model ]]; then
+    model=$(realpath -- "$model")
+elif [[ -e $model || $model == /* || $model == .* || $model == */*/* ]]; then
+    fail "Model directory not found: $model"
+fi
+
+if [[ $model == "$root/models/NemoChonk-Nano-95B-A7B-Preview" ]]; then
+    nemo=1
+fi
+if (( nemo )); then
+    [[ -d $model ]] || fail "--nemo requires a local native model directory"
+    for file in params.json tekken.json consolidated.safetensors.index.json LICENSE.md; do
+        [[ -f $model/$file ]] || fail "Missing native model file: $model/$file"
+    done
+    if (( spar || spar_opt )) || [[ -n $profile || ( -n $ara && $ara != refine ) ]]; then
+        fail "--nemo supports classic ARA and --ara-refine only"
+    fi
+    project_env+=("HERETIC_NEMO=1" "USE_HUB_KERNELS=0" "OMP_NUM_THREADS=4" "MKL_NUM_THREADS=4" "TOKENIZERS_PARALLELISM=false" "PYTHONDONTWRITEBYTECODE=1")
+    config=${HERETIC_CONFIG_FILE:-}
+    if [[ $ara == refine ]]; then
+        project_env+=("HERETIC_ARA_MODE=refine")
+        config=${config:-config.ara-refine.toml}
+    fi
+    if [[ -n $config ]]; then
+        [[ $config == /* ]] || config=$root/$config
+        [[ -f $config ]] || fail "Missing $config"
+        project_env+=("HERETIC_CONFIG_FILE=$config")
+    fi
+elif [[ -n $ara ]]; then
     (( ! spar )) || fail "--ara-$ara cannot be combined with --spar"
     [[ $profile != benchmark && $profile != benchmark-long ]] || fail "--ara-$ara cannot be combined with a benchmark"
     [[ -f $root/config.ara-$ara.toml ]] || fail "Missing $root/config.ara-$ara.toml"
@@ -141,14 +176,7 @@ elif (( ! spar )) && [[ -z $ara ]] &&
     # Forward the old preset explicitly if the stand adapter filters the environment.
     project_env+=("HERETIC_CONFIG_FILE=$root/config.spar-opt-legacy.toml")
 fi
-# Resolve existing local directories from the caller's working directory.
-if [[ -d $model ]]; then
-    model=$(realpath -- "$model")
-elif [[ -e $model || $model == /* || $model == .* || $model == */*/* ]]; then
-    fail "Model directory not found: $model"
-fi
-
-if [[ $model == "$root/models/Matilda-Quokka-1-40B" && -d $model ]]; then
+if (( ! nemo )) && [[ $model == "$root/models/Matilda-Quokka-1-40B" && -d $model ]]; then
     project_env+=("HERETIC_TRUSTED_MODEL_PATH=$model")
     if [[ -n $ara ]]; then
         profile=fast
@@ -160,7 +188,7 @@ fi
 # Use Quokka's PyTorch fallback on Volta without fetching optional Hub kernels.
 if [[ -n $profile ]]; then
     project_env+=("HERETIC_QUOKKA_MODE=$profile" "USE_HUB_KERNELS=0")
-elif [[ -f "$model/modeling_quokka.py" || $model == Maincode/Matilda-Quokka-1-40B ]]; then
+elif (( ! nemo )) && [[ -f "$model/modeling_quokka.py" || $model == Maincode/Matilda-Quokka-1-40B ]]; then
     project_env+=("USE_HUB_KERNELS=${USE_HUB_KERNELS:-0}")
 fi
 

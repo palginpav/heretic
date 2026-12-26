@@ -46,6 +46,7 @@ import re
 import time
 import warnings
 from collections.abc import Callable, Iterator
+from contextlib import ExitStack
 from importlib.metadata import version
 from os.path import commonprefix
 from pathlib import Path
@@ -116,6 +117,7 @@ if TYPE_CHECKING:
     from .modifiers.ara import Parameters as ARAParameters
     from .modifiers.spar_opt import Parameters as SparOptParameters
     from .modifiers.spar_opt import SparOpt
+    from .nemo_model import NemoModel
 
 _SPAR_PLUGIN = "heretic.modifiers.sparbliteration.Sparbliteration"
 _SPAR_OPT_PLUGIN = "heretic.modifiers.spar_opt.SparOpt"
@@ -167,8 +169,15 @@ def _checkpoint_model_key(model: str) -> str:
     return "".join(c if (c.isalnum() or c in ["_", "-"]) else "--" for c in model)
 
 
-def _study_checkpoint_file(settings: Settings) -> str:
+def _classic_checkpoint_key(settings: Settings) -> str:
     model_key = _checkpoint_model_key(settings.model)
+    if (getattr(settings, "model_extra", None) or {}).get("nemo_backend"):
+        model_key += "--nemo-1catrt"
+    return model_key
+
+
+def _study_checkpoint_file(settings: Settings) -> str:
+    model_key = _classic_checkpoint_key(settings)
     # Keep existing ARA checkpoint paths and disambiguate Sparbliteration
     # even when using a custom configuration in the ordinary directory.
     if _uses_spar_opt(settings):
@@ -187,7 +196,7 @@ def _study_checkpoint_file(settings: Settings) -> str:
 def _refine_source_path(settings: Settings, checkpoint: str) -> Path:
     source = Path(
         settings.ara_refine_source
-        or (Path("checkpoints") / (_checkpoint_model_key(settings.model) + ".jsonl"))
+        or (Path("checkpoints") / (_classic_checkpoint_key(settings) + ".jsonl"))
     ).resolve()
     target = Path(checkpoint).resolve()
     if source == target or (
@@ -324,8 +333,10 @@ def _refine_score_values(
 
 
 def _validate_checkpoint_identity(saved: str | None, requested: Settings) -> None:
+    backend = (getattr(requested, "model_extra", None) or {}).get("nemo_backend")
     requested_isolated = (
-        _uses_sparbliteration(requested)
+        backend
+        or _uses_sparbliteration(requested)
         or _uses_spar_opt(requested)
         or _ara_mode(requested)
     )
@@ -336,12 +347,22 @@ def _validate_checkpoint_identity(saved: str | None, requested: Settings) -> Non
             )
         return
     stored = json.loads(saved)
+    if stored.get("nemo_backend") != backend:
+        raise ValueError("Checkpoint backend or native model identity changed.")
     isolated = any(
         config.get("plugin") in {_SPAR_PLUGIN, _SPAR_OPT_PLUGIN, *_ARA_PROFILES}
         for config in stored.get("modifiers", [])
     )
     if isolated or requested_isolated:
         restored = Settings.model_validate_init_only(stored, requested)
+        if backend and (
+            restored.scorers != requested.scorers
+            or restored.batch_size != 1
+            or restored.response_prefix != requested.response_prefix
+            or restored.quantization != QuantizationMethod.NONE
+            or restored.seed is None
+        ):
+            raise ValueError("NemoChonk checkpoint has incompatible settings.")
         if (
             restored.modifiers != requested.modifiers
             or restored.model != requested.model
@@ -572,6 +593,11 @@ def obtain_export_strategy(
 
 
 def run():
+    with ExitStack() as resources:
+        _run(resources)
+
+
+def _run(resources: ExitStack) -> None:
     # Modified "Pagga" font from https://budavariam.github.io/asciiart-text/
     print(f"[cyan]█░█░█▀▀░█▀▄░█▀▀░▀█▀░█░█▀▀[/]  v{version('heretic-llm')}")
     print(
@@ -603,11 +629,14 @@ def run():
     ) and "--model" not in sys.argv:
         sys.argv.extend(["--model", ""])
 
+    nemo = os.environ.get("HERETIC_NEMO") == "1"
     try:
         # The required argument "model" must be provided by the user,
         # either on the command line or in the configuration file.
         settings = Settings()
     except ValidationError as error:
+        if nemo:
+            raise
         print(f"[red]Configuration contains [bold]{error.error_count()}[/] errors:[/]")
 
         for error_details in error.errors():
@@ -621,6 +650,10 @@ def run():
         )
         return
 
+    if nemo:
+        from .nemo_cli import configure_nemo
+
+        configure_nemo(settings)
     profile = quokka_mode(settings.model)
     if os.environ.get(QUOKKA_MODE_ENV) and profile is None:
         raise RuntimeError(
@@ -800,6 +833,8 @@ def run():
         return
 
     study_checkpoint_file = _study_checkpoint_file(settings)
+    if nemo and Path(study_checkpoint_file).is_symlink():
+        raise ValueError("NemoChonk requires a regular checkpoint file.")
     existing_study = None
     if not (
         (spar_opt or refine)
@@ -912,7 +947,7 @@ def run():
                 settings.n_trials = restored.n_trials
             else:
                 settings = restored
-            if spar_opt:
+            if spar_opt or nemo:
                 # Resume the saved search configuration, while taking export/menu
                 # choices (including explicitly selecting a Pareto point) from
                 # this invocation.
@@ -921,12 +956,17 @@ def run():
                 settings.model_action = requested.model_action
                 settings.n_additional_trials = requested.n_additional_trials
                 settings.export_strategy = requested.export_strategy
+                if nemo:
+                    settings.save_directory = requested.save_directory
                 if settings.seed is None:
                     raise ValueError(
-                        "SparOpt checkpoint has no saved seed. Use a fresh study_checkpoint_dir."
+                        "Checkpoint has no saved seed. Use a fresh study_checkpoint_dir."
                     )
             if (
-                _uses_sparbliteration(settings) or spar_opt or _ara_mode(settings)
+                _uses_sparbliteration(settings)
+                or spar_opt
+                or _ara_mode(settings)
+                or nemo
             ) and settings.seed is not None:
                 transformers.set_seed(settings.seed)
             if profile == "fast":
@@ -947,7 +987,7 @@ def run():
                 f"* Independent TPE searches: {(settings.n_trials + 1) // 2} benign-aware, "
                 f"{settings.n_trials // 2} RMS. Minimize refusals with KL ≤ {kl_limit}."
             )
-    retry_interrupted = ara_mode in ("fast", "refine") or spar_opt
+    retry_interrupted = ara_mode in ("fast", "refine") or spar_opt or nemo
     if ara_mode is not None:
         print(
             f"ARA {ara_mode} mode. Checkpoint: [bold]{escape(study_checkpoint_file)}[/]"
@@ -985,7 +1025,17 @@ def run():
                 "* CPU offload remains enabled; GPU cache cleanup occurs after batched residuals and logits."
             )
 
-    model = Model(settings)
+    if nemo:
+        from .nemo_model import NemoModel
+
+        model = NemoModel(settings)
+        resources.callback(model.close)
+        print(
+            "* Memory counters below cover the Heretic Python process only. "
+            "1CatRT runs in a separate process."
+        )
+    else:
+        model = Model(settings)
     print()
     print_memory_usage()
 
@@ -1407,7 +1457,7 @@ def run():
         for name, score in scores:
             print(f"  * [bold]{name}:[/] [green]{score.rich_display}[/]")
 
-        if (max_trials is not None or ara_mode or spar_opt) and (
+        if (max_trials is not None or ara_mode or spar_opt or nemo) and (
             not all(map(math.isfinite, objective_values))
             or (spar_opt and not all(math.isfinite(score.value) for _, score in scores))
         ):
@@ -1485,7 +1535,10 @@ def run():
             finished = len(study.trials) >= settings.n_trials
         else:
             finished = not remaining_fixed_slots(study.trials, trial_budget())
-        if not (spar_opt or refine) or study.user_attrs.get("finished") != finished:
+        if (
+            not (spar_opt or refine or nemo)
+            or study.user_attrs.get("finished") != finished
+        ):
             study.set_user_attr("finished", finished)
 
     if not reproduction_mode:
@@ -1534,7 +1587,7 @@ def run():
                 seed=sampler_seed,
             )
         spar = _uses_sparbliteration(settings)
-        if (spar or ara_mode or spar_opt) and existing_study is not None:
+        if (spar or ara_mode or spar_opt or nemo) and existing_study is not None:
             # create_study can append to a journal even when load_if_exists is
             # set. A rejected resume must leave the saved study untouched.
             study = optuna.load_study(
@@ -1562,7 +1615,11 @@ def run():
 
             identities = {
                 "refine_search": _refine_search_identity(history),
-                "ara_decode_profile": decode_profile(model),
+                "ara_decode_profile": (
+                    (settings.model_extra or {})["nemo_backend"]
+                    if nemo
+                    else decode_profile(model)
+                ),
                 "ara_capture_digest": cast(FastARA, modifier).capture_prompt_digest,
                 "ara_evaluation_digest": evaluation_digest(evaluator),
             }
@@ -1640,14 +1697,14 @@ def run():
             max_trials = len(finalists)
             ensure_fixed_schedule(study, [p.to_dict() for p in finalists])
             print(f"* Running full ARA evaluation for [bold]{max_trials}[/] finalists.")
-        elif not (spar_opt or refine) or existing_study is None:
+        elif not (spar_opt or refine or nemo) or existing_study is None:
             study.set_user_attr("settings", settings.model_dump_json())
         if spar_opt:
             if kl_limit is None and not study.get_trials(deepcopy=False):
                 study.enqueue_trial(cast("SparOpt", modifier).initial_params)
             if _terminal_trial_count(study) < settings.n_trials:
                 study.set_user_attr("finished", False)
-        elif refine:
+        elif refine or nemo:
             if (
                 terminal_count(study) < settings.n_trials
                 and study.user_attrs.get("finished") is not False
@@ -1656,14 +1713,41 @@ def run():
         else:
             study.set_user_attr("finished", False)
 
+        if nemo and not refine and existing_study is not None:
+            # An interrupted process can leave a RUNNING entry in the journal.
+            # Its replacement gets a new display ID and a fresh proposal.
+            for stale in study.get_trials(deepcopy=False, states=(TrialState.RUNNING,)):
+                study.tell(stale.number, state=TrialState.PRUNED)
         start_index = trial_index = (
-            terminal_count(study) if refine else len(study.trials)
+            terminal_count(study) if refine or nemo else len(study.trials)
         )
         if start_index > 0 and (not spar_opt or existing_study is not None):
             print()
             print("Resuming existing study.")
 
         optimize_pending_trials()
+        if nemo and not refine and study.user_attrs.get("finished"):
+            from .ara_history import KL_LIMIT
+
+            eligible = sum(
+                t.values is not None and 0 <= t.values[1] <= KL_LIMIT
+                for t in study.get_trials(states=(TrialState.COMPLETE,))
+            )
+            print(
+                f"* ARA-Refine: {eligible} classic trials with KL ≤ {KL_LIMIT} "
+                "(at least 3 required)."
+            )
+        if nemo and settings.model_action == "exit":
+            if not study.user_attrs["finished"]:
+                raise RuntimeError("NemoChonk optimization interrupted.")
+            if not study.get_trials(states=(TrialState.COMPLETE,)):
+                if not refine:
+                    raise RuntimeError("No NemoChonk ARA trial completed successfully.")
+                print("[yellow]No refinement candidate met the KL limit.[/]")
+            print(
+                f"Optimization finished. Checkpoint: [bold]{escape(study_checkpoint_file)}[/]"
+            )
+            return
 
     trial_loop_active = True
     restore_selection: Callable[[], None] | None = None
@@ -1800,12 +1884,15 @@ def run():
                 ),
             )
 
-            if (
-                (kl_limit is not None or refine_limit is not None)
-                and settings.trial_index is not None
-                and settings.trial_index >= len(sorted_trials)
+            if settings.trial_index is not None and settings.trial_index >= len(
+                sorted_trials
             ):
-                raise ValueError("Trial index is outside the KL-eligible Pareto front.")
+                if kl_limit is not None or refine_limit is not None:
+                    raise ValueError(
+                        "Trial index is outside the KL-eligible Pareto front."
+                    )
+                if nemo:
+                    raise ValueError("Trial index is outside the Pareto front.")
 
             def format_trial_title(trial: FrozenTrial) -> str:
                 prefix = f"[Trial {trial.user_attrs['index']:>3}]"
@@ -1860,7 +1947,7 @@ def run():
 
             print()
             if (
-                max_trials is not None or ara_mode or spar_opt
+                max_trials is not None or ara_mode or spar_opt or nemo
             ) and not study.user_attrs["finished"]:
                 print("[yellow]Optimization interrupted.[/]")
             else:
@@ -1868,7 +1955,9 @@ def run():
             if fixed_remaining is not None:
                 print(f"* Remaining fixed candidates: [bold]{fixed_remaining}[/]")
 
-            if settings.trial_index is None and completed_trials:
+            if settings.trial_index is None and completed_trials and nemo:
+                print("Select a Pareto-optimal trial to save a merged native model.")
+            elif settings.trial_index is None and completed_trials:
                 print()
                 print(
                     "The following trials resulted in Pareto optimal combinations of the optimization objectives. "
@@ -2098,6 +2187,12 @@ def run():
 
             reset_trial_model()
             restore_selection = reset_trial_model
+
+            if nemo:
+                from .nemo_cli import save_native
+
+                save_native(cast("NemoModel", model), settings)
+                continue
 
             action_loop_active = True
 

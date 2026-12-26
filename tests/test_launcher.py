@@ -424,6 +424,69 @@ sys.exit(int(os.environ.get("FAKE_HERETIC_EXIT", "0")))
             "HERETIC_ARA_MODE=refine", json.loads(self.adapter_log.read_text())
         )
 
+    def test_nemo_native_modes_and_config_forwarding(self) -> None:
+        native = self.project / "models" / "NemoChonk-Nano-95B-A7B-Preview"
+        native.mkdir(parents=True)
+        for name in (
+            "params.json",
+            "tekken.json",
+            "consolidated.safetensors.index.json",
+            "LICENSE.md",
+        ):
+            (native / name).touch()
+        del self.env["HERETIC_CONFIG_FILE"]
+        result = self.invoke("--dry-run", str(native), "--model-action", "exit")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("HERETIC_NEMO=1", result.stdout)
+        self.assertNotIn("HERETIC_QUOKKA_MODE", result.stdout)
+        self.assert_no_execution()
+        result = self.invoke("--ara-refine", str(native))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        env = self.read_invocation()["env"]
+        self.assertEqual(env["HERETIC_NEMO"], "1")
+        self.assertEqual(env["HERETIC_ARA_MODE"], "refine")
+        self.assertEqual(
+            env["HERETIC_CONFIG_FILE"], str(self.project / "config.ara-refine.toml")
+        )
+        custom = self.project / "custom config.toml"
+        custom.touch()
+        self.env["HERETIC_CONFIG_FILE"] = custom.name
+        local = self.project / "alternate"
+        native.rename(local)
+        result = self.invoke("--nemo", str(local))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            self.read_invocation()["env"]["HERETIC_CONFIG_FILE"], str(custom)
+        )
+        self.env["HERETIC_NEMO"] = "1"
+        self.assertEqual(self.invoke("owner/other").returncode, 0)
+        self.assertNotIn("HERETIC_NEMO", self.read_invocation()["env"])
+
+    def test_nemo_rejects_non_native_and_incompatible_modes(self) -> None:
+        for target in ("owner/other", str(self.model)):
+            self.assertEqual(self.invoke("--nemo", target).returncode, 2)
+        for name in (
+            "params.json",
+            "tekken.json",
+            "consolidated.safetensors.index.json",
+            "LICENSE.md",
+        ):
+            (self.model / name).touch()
+        for flag in (
+            "--fast",
+            "--ara-fast",
+            "--ara-turbo",
+            "--benchmark",
+            "--benchmark-long",
+            "--spar",
+            "--spar-opt",
+        ):
+            with self.subTest(flag=flag):
+                result = self.invoke("--nemo", flag, str(self.model))
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("classic ARA", result.stderr)
+        self.assert_no_execution()
+
     def test_accelerated_ara_marker_is_invocation_local(self) -> None:
         self.env["HERETIC_ARA_MODE"] = "turbo"
         result = self.invoke("--dry-run", "--ara-fast", "./My Model")
