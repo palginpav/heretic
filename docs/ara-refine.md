@@ -6,6 +6,12 @@ refusal rate subject to first-token KL divergence ≤ 0.1. The default budget is
 100 new attempts. The original journal contributes observations without using
 any of those new attempts.
 
+For [NemoChonk on 1CatRT](nemochonk.md), run both stages with `--nemo` on
+the original directory. Refinement reads the journal ending in
+`--nemo-1catrt.jsonl` and selects three successful trials with KL ≤ 0.1.
+It ranks them by lowest refusal rate, then lowest KL, then trial ID.
+Failed edits are excluded.
+
 ## Run with the original Quokka
 
 ```bash
@@ -32,8 +38,10 @@ successful observations and includes results above the KL limit as infeasible
 observations. For the completed Quokka round this yields 97 observations from
 100 attempts.
 
-Each block of 20 new attempts contains six, five, five and four slots from the
-respective searches. Thus 100 new slots are allocated as follows.
+Each block of 20 new attempts assigns six, five and five slots to the three
+parents in order and four to the common search. The table shows the default
+100 attempts with the Quokka parent IDs. NemoChonk uses the same allocation
+with its own selected parents.
 
 | Search | Slots | Start layer | End layer | Preserve weight | Steering weight | Overcorrection weight | Neighbors |
 | --- | ---: | --- | --- | --- | --- | --- | --- |
@@ -76,8 +84,9 @@ interleaved allocation.
 The result menu preserves the usual choice among Pareto-optimal completed
 trials meeting the KL constraint. The first entry minimizes refusals and then
 KL. For noninteractive export add `--trial-index 0 --model-action save` to the
-command above. Both merged and adapter exports are supported. If no eligible
-candidate is found, the menu offers more trials or exit. The output shows
+command above. Quokka supports both merged and adapter exports. NemoChonk
+supports local merged export only. If no eligible candidate is found, the
+menu offers more trials or exit. The output shows
 historical parent scores, per-search eligibility and the best new result
 alongside the best feasible classic result.
 

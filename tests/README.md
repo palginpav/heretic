@@ -144,6 +144,17 @@ decode benchmarks.
 .venv/bin/python -B -m unittest discover -s tests -p 'test_quokka*.py'
 ```
 
+For [NemoChonk](../docs/nemochonk.md), use the same CPU environment.
+These tests exercise native shard export, the four-rank protocol, ARA and
+ARA-Refine, including recovery from a nonfinite edit. They use small
+tensors and a stand-in for 1CatRT. The launcher tests cover mode selection
+and incompatible flags.
+
+```bash
+.venv/bin/python -B -m unittest discover -s tests -p 'test_nemo*.py'
+.venv/bin/python -B -m unittest discover -s tests -p 'test_launcher.py'
+```
+
 The original unit discovery command from the `tests` directory is also
 available.
 

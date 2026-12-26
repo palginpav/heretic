@@ -24,8 +24,9 @@ All in an afternoon, on your gaming PC.
 
 ## Fork quick start
 
-This fork adds a V100 launcher, optional Volta decode kernels for Matilda
-Quokka 1 40B, terminal progress reporting and model editing presets.
+This fork adds a V100 launcher, native 1CatRT inference for NemoChonk,
+optional Volta decode kernels for Matilda Quokka 1 40B, terminal progress
+reporting and model editing presets.
 For local development, install from this checkout with `uv` and Python 3.12.
 
 ```sh
@@ -38,7 +39,7 @@ UV_CACHE_DIR=.cache/uv uv sync --frozen --no-dev --python 3.12
 ```
 
 The lock file defaults to CPU PyTorch wheels for [development and tests](tests/README.md#2-unit-tests).
-For GPU runs, follow the [V100 and Quokka setup guide](docs/v100.md)
+For GPU runs, follow the [V100 setup guide](docs/v100.md)
 to install CUDA wheels and configure the external `run-on-v100` adapter.
 The launcher automatically trusts custom model code in the designated local
 Quokka directory. [Review the trust boundary](docs/v100.md#local-matilda-quokka-1-40b)
@@ -46,12 +47,19 @@ before placing model files there.
 
 | Launcher option | Behavior |
 | --- | --- |
+| [`--nemo`](docs/nemochonk.md) | Run classic ARA or ARA-Refine on NemoChonk with 1CatRT across four V100s. |
 | [`--fast`](docs/v100.md#optional-decode-kernels) | Enable Volta decoding for local Quokka with the usual modifier. |
 | [`--ara-fast`](docs/ara-acceleration.md) | Fit independent projections in parallel and keep full trial evaluations. |
 | [`--ara-turbo`](docs/ara-acceleration.md#ara-turbo-selection) | Screen candidates in two rounds and fully evaluate the finalists. |
 | [`--ara-refine`](docs/ara-refine.md) | Use completed classic ARA trials to seed four searches for lower refusals with KL ≤ 0.1. |
 | [`--spar`](docs/sparbliteration.md) | Compare up to six sparse edits with Heretic's scorers. |
 | [`--spar-opt`](docs/spar-opt.md) | Run two independent 50-trial Optuna searches to minimize refusals with KL ≤ 0.1. |
+
+For **NemoChonk-Nano-95B-A7B-Preview**, follow the
+[1CatRT setup and recovery guide](docs/nemochonk.md). The bridge requires a
+local LLRunner installation. Both stages take the original model directory.
+Refinement reads the completed classic journal and automatically chooses
+three parents with KL ≤ 0.1.
 
 All three accelerated ARA presets enable `--fast` automatically on local Quokka.
 The [decode benchmarks](docs/v100.md#offline-decode-benchmarks) measure
@@ -149,6 +157,7 @@ for available configuration options. Heretic loads the configuration from
 When batch size is set to `0` (the ordinary default), Heretic benchmarks the
 system to choose a batch size. A positive batch size skips automatic tuning.
 The local Quokka launcher defaults to a fixed batch size in its fast modes.
+NemoChonk uses a batch size of one with tensor parallelism across four GPUs.
 Upstream reported that on an RTX 3090, with the default configuration, processing
 [Qwen3-4B-Instruct-2507](https://huggingface.co/Qwen/Qwen3-4B-Instruct-2507)
 takes about 30-40 minutes.
@@ -156,6 +165,8 @@ takes about 30-40 minutes.
 After Heretic has finished processing a model, you are given the choice to
 save the model, upload it to Hugging Face, chat with it to test how well it works,
 run standard benchmarks on it, or any combination of those actions.
+The [NemoChonk workflow](docs/nemochonk.md) supports local merged export
+or exit with a saved journal.
 
 
 ## Controlling what Heretic does using scorer plugins
