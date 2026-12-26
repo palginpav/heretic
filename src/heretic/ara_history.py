@@ -139,6 +139,12 @@ def _compatible_profiles(saved: Settings, requested: Settings) -> tuple[str, str
 
     _validate_plugins(saved, _CLASSIC_PLUGIN)
     _validate_plugins(requested, _REFINE_PLUGIN)
+    if (saved.model_extra or {}).get("nemo_backend") != (
+        requested.model_extra or {}
+    ).get("nemo_backend"):
+        raise ValueError(
+            "Classic ARA source backend or native model identity mismatch."
+        )
     if saved.scorers != requested.scorers:
         raise ValueError("Classic ARA source scorer configuration mismatch.")
 
@@ -319,10 +325,12 @@ def _observation(
 
 
 def load_history(
-    path: Path, settings: Settings, parent_ids: tuple[int, ...] = PARENT_IDS
+    path: Path, settings: Settings, parent_ids: tuple[int, ...] | None = PARENT_IDS
 ) -> History:
     """Load complete measured trials and bind compatible saved settings in place."""
-    if (
+    if parent_ids is None and not (settings.model_extra or {}).get("nemo_backend"):
+        raise ValueError("Automatic ARA parent selection requires NemoChonk.")
+    if parent_ids is not None and (
         len(parent_ids) != 3
         or any(type(index) is not int or index < 1 for index in parent_ids)
         or len(set(parent_ids)) != 3
@@ -369,6 +377,16 @@ def load_history(
             "Classic ARA source contains no finite completed observations."
         )
     by_index = {observation.index: observation for observation in observations}
+    if parent_ids is None:
+        eligible = sorted(
+            (obs for obs in observations if obs.kl <= KL_LIMIT),
+            key=lambda obs: (obs.refusals, obs.kl, obs.index),
+        )
+        if len(eligible) < 3:
+            raise ValueError(
+                f"NemoChonk refinement requires three measured parents with KL ≤ {KL_LIMIT}."
+            )
+        parent_ids = tuple(obs.index for obs in eligible[:3])
     parents = []
     for index in parent_ids:
         observation = by_index.get(index)
@@ -382,5 +400,7 @@ def load_history(
     settings.seed = requested.seed
     settings.batch_size = requested.batch_size
     settings.response_prefix = requested.response_prefix
+    if settings.ara_refine_parents is None:
+        settings.ara_refine_parents = (parent_ids[0], parent_ids[1], parent_ids[2])
     cast(dict[str, Any], settings.model_extra).update(requested.model_extra or {})
     return History(tuple(observations), tuple(parents), cast(int, saved.seed), digest)

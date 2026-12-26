@@ -434,17 +434,17 @@ class Settings(BaseSettings):
         exclude=True,
     )
 
-    ara_refine_parents: tuple[PositiveInt, PositiveInt, PositiveInt] = Field(
+    ara_refine_parents: tuple[PositiveInt, PositiveInt, PositiveInt] | None = Field(
         default=(50, 81, 100),
-        description="Three distinct feasible classic ARA parent trial display IDs.",
+        description="Three distinct feasible classic ARA parent trial display IDs. NemoChonk selects them automatically when omitted.",
     )
 
     @field_validator("ara_refine_parents")
     @classmethod
     def validate_ara_refine_parents(
-        cls, value: tuple[int, int, int]
-    ) -> tuple[int, int, int]:
-        if len(set(value)) != 3:
+        cls, value: tuple[int, int, int] | None
+    ) -> tuple[int, int, int] | None:
+        if value is not None and len(set(value)) != 3:
             raise ValueError("parent trial IDs must be distinct")
         return value
 
@@ -561,7 +561,7 @@ class Settings(BaseSettings):
 
     model_action: str | None = Field(
         default=None,
-        description='Action to take with the modified model: "save", "upload", or unset to prompt the user.',
+        description='Action to take with the modified model: "save", "upload", or unset to prompt the user. For NemoChonk, "exit" finishes the study without export.',
     )
 
     save_directory: str | None = Field(
